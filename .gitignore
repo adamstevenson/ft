@@ -1,0 +1,3 @@
+build/
+# What must not be published, for make check-release.
+.private-words
