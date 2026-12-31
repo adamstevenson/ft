@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <sys/stat.h>
 
@@ -59,6 +61,11 @@ namespace {
 			if(text::isOneOf(call.tool, FOLDER_LISTERS)) addFolders(listed, call.arguments);
 		}
 		return listed;
+	}
+
+	bool isStillThere(const std::string& path, collection kind) {
+		if(kind == collection::archive) return files::isFile(path);
+		return files::isFolder(path);
 	}
 
 	mode_t kindOf(const files::entry& entry, const std::string& path) {
@@ -138,16 +145,24 @@ namespace {
 	// only by size and time: a file rewritten at the same length, its time set back, looks the same in both. Once a
 	// session has listed two such collections, the reply names the call that compares their bytes. Measured: three runs
 	// set two listings side by side by size and missed a file changed at the same length (a folder copied aside before a
-	// script ran; two release archives).
+	// script ran; two release archives). Reading the names walks folders and starts ft, so no lock is held meanwhile.
 	class listedPairs : public callAdvisor {
 	public:
+		// The call's own collections are listed from here on, in one step with the look at the earlier ones: of two calls
+		// answered at once, each with one half of a pair, the later one sees the other's.
 		Strings notesFor(const std::string& tool, const Json& arguments) override {
 			Strings notes;
-			collections earlier = listed;
-			for(const auto& [path, kind] : collectionsIn(tool, arguments)) {
-				namesIn.erase(path);
+			const collections named = collectionsIn(tool, arguments);
+			collections earlier = listedBefore(named);
+			for(const auto& [path, kind] : named) {
+				forgetNames(path);
 				for(const auto& [other, otherKind] : earlier) {
 					if(otherKind != kind || isNested(path, other)) continue;
+					// Its names may be known from before it was renamed or removed.
+					if(!isStillThere(other, otherKind)) {
+						forget(other);
+						continue;
+					}
 					const std::string note = pairNote(other, path, kind);
 					if(!note.empty()) notes.push_back(note);
 				}
@@ -156,16 +171,18 @@ namespace {
 			return notes;
 		}
 
-		void remember(const std::string& tool, const Json& arguments) override {
-			for(const auto& [path, kind] : collectionsIn(tool, arguments)) {
-				listed.erase(path);
-				listed[path] = kind;
-			}
+		// The call is among the listed already; what is past the bound goes.
+		void remember(const std::string&, const Json&) override {
+			const std::lock_guard<std::mutex> lock(guard);
 			while(listed.size() > KEPT) listed.erase(std::string(listed.front().first));
 			std::erase_if(namesIn, [&](const auto& folder) { return !listed.has(folder.first); });
 		}
 
+		bool guardsItself() const override { return true; }
+
 	private:
+		// Held for each look at the members below and each change of them.
+		std::mutex guard;
 		// Each collection listed so far, the newest last.
 		collections listed;
 		// The files each held when last compared, so a listing reads again only what it names.
@@ -173,20 +190,66 @@ namespace {
 		// The kinds a pair was named of: the note names the call that compares any two.
 		std::set<collection> told;
 
-		const Strings& namesOf(const std::string& path, collection kind) {
+		// What was listed before the call that names these, which are listed after it.
+		collections listedBefore(const collections& named) {
+			const std::lock_guard<std::mutex> lock(guard);
+			const collections before = listed;
+			for(const auto& [path, kind] : named) {
+				listed.erase(path);
+				listed[path] = kind;
+			}
+			return before;
+		}
+
+		void forget(const std::string& path) {
+			const std::lock_guard<std::mutex> lock(guard);
+			listed.erase(path);
+			namesIn.erase(path);
+		}
+
+		void forgetNames(const std::string& path) {
+			const std::lock_guard<std::mutex> lock(guard);
+			namesIn.erase(path);
+		}
+
+		std::optional<Strings> namesHeld(const std::string& path) {
+			const std::lock_guard<std::mutex> lock(guard);
 			const auto held = namesIn.find(path);
-			if(held != namesIn.end()) return held->second;
-			if(kind == collection::archive) return namesIn[path] = memberNames(path);
-			return namesIn[path] = relativeFiles(path);
+			if(held == namesIn.end()) return std::nullopt;
+			return held->second;
+		}
+
+		Strings namesOf(const std::string& path, collection kind) {
+			const std::optional<Strings> held = namesHeld(path);
+			if(held) return *held;
+			Strings names;
+			if(kind == collection::archive) {
+				names = memberNames(path);
+			} else {
+				names = relativeFiles(path);
+			}
+			const std::lock_guard<std::mutex> lock(guard);
+			namesIn[path] = names;
+			return names;
+		}
+
+		bool isTold(collection kind) {
+			const std::lock_guard<std::mutex> lock(guard);
+			return told.contains(kind);
+		}
+
+		// Whether no other call has told of the kind meanwhile.
+		bool isFirstToTell(collection kind) {
+			const std::lock_guard<std::mutex> lock(guard);
+			return told.insert(kind).second;
 		}
 
 		// '' once a pair of the kind was named, and for two that hold too little in common to be two versions of one.
 		std::string pairNote(const std::string& first, const std::string& second, collection kind) {
-			if(told.contains(kind)) return "";
+			if(isTold(kind)) return "";
 			const Strings names = namesOf(first, kind);
 			const std::size_t shared = sharedNames(names, namesOf(second, kind));
-			if(shared == 0) return "";
-			told.insert(kind);
+			if(shared == 0 || !isFirstToTell(kind)) return "";
 			if(kind == collection::archive) return archivesNote(first, second);
 			return foldersNote(first, second, shared);
 		}

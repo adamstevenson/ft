@@ -15,6 +15,7 @@ namespace {
 	constexpr std::size_t MOST_OPEN = 64;
 	// Down to this many folders a path is walked faster than that of a descriptor.
 	constexpr std::size_t SHORT_WAY = 16;
+	constexpr mode_t USUAL_MODE = 0777;
 	// A folder that may be entered but not read is written into as well, where the system can open one so.
 #if defined(O_PATH)
 	constexpr int TO_ENTER = O_PATH;
@@ -52,7 +53,8 @@ namespace {
 	}
 }
 
-extractionFolders::extractionFolders(const std::string& top) : top(top), topDescriptor(openedIn(AT_FDCWD, top, 0)) {
+extractionFolders::extractionFolders(const std::string& top, const folderModes& modes)
+	: top(top), modes(modes), topDescriptor(openedIn(AT_FDCWD, top, 0)) {
 	if(topDescriptor < 0) {
 		files::setSystemProblem();
 		fail("cannot enter " + shownPath::of(top) + ": " + files::lastProblem());
@@ -67,6 +69,11 @@ extractionFolders::~extractionFolders() {
 
 std::string extractionFolders::made(const std::string& name) {
 	enter(name, true);
+	return pathInUse();
+}
+
+std::string extractionFolders::entered(const std::string& name) {
+	if(!enter(name, false)) return "";
 	return pathInUse();
 }
 
@@ -126,7 +133,7 @@ int extractionFolders::opened(const std::string& name, bool makesMissing) const 
 	if(descriptor < 0 && errno == ENOENT) {
 		if(!makesMissing) return -1;
 		// Another process may make it first.
-		const bool isThere = ::mkdirat(parent, name.c_str(), 0777) == 0 || errno == EEXIST;
+		const bool isThere = ::mkdirat(parent, name.c_str(), modeToMake(name)) == 0 || errno == EEXIST;
 		if(isThere) descriptor = openedIn(parent, name, O_NOFOLLOW);
 	}
 	if(descriptor >= 0) return descriptor;
@@ -134,6 +141,15 @@ int extractionFolders::opened(const std::string& name, bool makesMissing) const 
 	const std::string shown = shownPath::of(shownWay() + "/" + name);
 	if(isLinkIn(parent, name)) fail(shown + " has become a link, and nothing is extracted through one");
 	fail("cannot create " + shown + ": " + files::lastProblem());
+}
+
+mode_t extractionFolders::modeToMake(const std::string& name) const {
+	if(modes.empty()) return USUAL_MODE;
+	std::string path;
+	for(const openFolder& folder : way) path += folder.name + "/";
+	const auto own = modes.find(path + name);
+	if(own == modes.end()) return USUAL_MODE;
+	return own->second;
 }
 
 std::string extractionFolders::pathInUse() const {

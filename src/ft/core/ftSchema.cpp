@@ -54,11 +54,11 @@ namespace {
 	}
 
 	// A 'commaList' parameter is a text of names parted by commas, which a call may also give as a list;
-	// 'whenTrue' is the value that a bare true stands for.
+	// 'whenTrue' is the value that a bare true stands for; 'needs' names the parameter this one is never given without.
 	Json translationOf(const Json& definition) {
 		Json translation = Json::object({{"cli", definition["cli"]}, {"type", definition["type"]}});
 		for(const char* key : {"flag", "command", "when", "path", "required", "bare", "fields", "fieldsHelp", "joins",
-				"commaList", "items", "whenTrue"}) {
+				"commaList", "items", "whenTrue", "needs"}) {
 			if(definition.has(key)) translation[key] = definition[key];
 		}
 		return translation;

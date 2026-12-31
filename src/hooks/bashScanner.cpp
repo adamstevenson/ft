@@ -393,7 +393,7 @@ void bashScanner::readWordPart() {
 
 // A [[ where a program may stand, the [ of name[...], or a letter.
 void bashScanner::readSquareBracket() {
-	const frame& here = frames.back();
+	frame& here = frames.back();
 	const bool isFirstWord = here.isAtProgram && !here.isNamingFunction && here.wordsToPattern == 0
 		&& here.pattern == casePattern::none && here.target == redirection::none;
 	const char behind = following(2);
@@ -402,11 +402,13 @@ void bashScanner::readSquareBracket() {
 		pass(2);
 		endWord();
 		push(place::condition);
-	} else if(isName(wordSoFar())) {
+	} else if(!here.hasBracketInWord && isName(wordSoFar())) {
+		here.hasBracketInWord = true;
 		push(place::subscript);
 		pass(1);
 	} else {
 		readWordPart();
+		frames.back().hasBracketInWord = true;
 	}
 }
 
@@ -618,7 +620,9 @@ void bashScanner::beginCall() {
 void bashScanner::beginWord() {
 	const place kind = frames.back().kind;
 	if(kind == place::commands || kind == place::group) beginCall();
-	if(!frames.back().wordStart) frames.back().wordStart = at;
+	if(frames.back().wordStart) return;
+	frames.back().wordStart = at;
+	frames.back().hasBracketInWord = false;
 }
 
 void bashScanner::endWord() {

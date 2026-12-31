@@ -7,11 +7,13 @@
 #include "networkTarget.h"
 #include "process.h"
 #include "programRun.h"
+#include "punycode.h"
 #include "regex.h"
 #include "toolMentions.h"
 #include "wording.h"
 
 #include <algorithm>
+#include <set>
 
 namespace {
 	constexpr int DNS_PORT = 53;
@@ -29,6 +31,35 @@ namespace {
 		int run(const Strings& arguments) override;
 	};
 
+	// A name as it was given and as DNS has it, which is in ASCII alone.
+	struct dnsName {
+		std::string given;
+		std::string asked;
+
+		static dnsName of(const std::string& text);
+		// "münchen.de (xn--mnchen-3ya.de)", or the name alone when the two are the same.
+		std::string shown() const;
+	};
+
+	dnsName dnsName::of(const std::string& text) {
+		const std::string given = text::trimRight(text::lower(text::trim(text)), ".");
+		std::string asked = given;
+		if(!encoding::isAscii(given)) {
+			asked = text::trimRight(punycode::encoded(given).value_or(given), ".");
+			if(!encoding::isAscii(asked)) {
+				fail("'" + given + "' has no form that DNS takes: a name is UTF-8 text with no capital letter outside ASCII"
+					" and no part over 63 bytes");
+			}
+		}
+		if(asked.empty()) fail(USAGE);
+		return {given, asked};
+	}
+
+	std::string dnsName::shown() const {
+		if(given == asked) return given;
+		return given + " (" + asked + ")";
+	}
+
 	struct dnsRecord {
 		std::string name;
 		long long ttl = 0;
@@ -44,8 +75,25 @@ namespace {
 		long long milliseconds = 0;
 		std::vector<dnsRecord> records;
 		std::string failure;
+		// No server answered, and one let the time pass.
+		bool timedOut = false;
 
-		static digAnswer to(const Strings& question, const Strings& serverArguments);
+		static digAnswer readFrom(const programRun::captured& run);
+	};
+
+	// The dig of this machine, kept from the user's .digrc, which may change the form of its report.
+	class digProgram {
+	public:
+		explicit digProgram(const Strings& serverArguments) : serverArguments(serverArguments) {}
+
+		digAnswer ask(const Strings& question, int seconds, int tries);
+
+	private:
+		Strings serverArguments;
+		// An older dig refuses -r, and is told each setting of the form instead.
+		Strings formArguments = {"-r"};
+
+		programRun::captured run(const Strings& question, int seconds, int tries) const;
 	};
 
 	// A name's trailing dot is dropped from every value but TXT text, where a dot is content, and the root itself, as
@@ -59,17 +107,36 @@ namespace {
 		return {text::trimRight(fields[0], "."), text::toInteger(fields[1]), fields[3], value};
 	}
 
-	digAnswer digAnswer::to(const Strings& question, const Strings& serverArguments) {
+	digAnswer digProgram::ask(const Strings& question, int seconds, int tries) {
+		static const std::string REFUSED = "~^Invalid option: -r~m";
+		if(process::find("dig").empty()) fail("dig is not installed; ft dns needs it (dnsutils or bind-utils)");
+		programRun::captured answered = run(question, seconds, tries);
+		if(formArguments.size() == 1 && regex::matches(REFUSED, answered.errors)) {
+			formArguments = {"+noshort", "+ttlid", "+class", "+nottlunits", "+nomultiline"};
+			answered = run(question, seconds, tries);
+		}
+		return digAnswer::readFrom(answered);
+	}
+
+	// dig heeds -r only as its first argument.
+	programRun::captured digProgram::run(const Strings& question, int seconds, int tries) const {
+		Strings command = {"dig"};
+		command.insert(command.end(), formArguments.begin(), formArguments.end());
+		for(const char* argument : {"+noall", "+comments", "+answer", "+stats"}) command.push_back(argument);
+		command.push_back("+time=" + std::to_string(seconds));
+		command.push_back("+tries=" + std::to_string(tries));
+		command.insert(command.end(), serverArguments.begin(), serverArguments.end());
+		command.insert(command.end(), question.begin(), question.end());
+		return programRun::capture(command);
+	}
+
+	digAnswer digAnswer::readFrom(const programRun::captured& run) {
 		static const std::string STATUS = "~->>HEADER<<-.*status: (\\w+)~";
 		static const std::string TIME = "~^;; Query time: (\\d+) msec~";
 		static const std::string SERVER = "~^;; SERVER: ([^(\\s]+)~";
 		static const std::string FAILURE = "~^;; (.*(?:timed out|error|could not|no servers).*)$~i";
-		if(process::find("dig").empty()) fail("dig is not installed; ft dns needs it (dnsutils or bind-utils)");
-		Strings command = {"dig", "+noall", "+comments", "+answer", "+stats", "+time=2", "+tries=1"};
-		command.insert(command.end(), serverArguments.begin(), serverArguments.end());
-		command.insert(command.end(), question.begin(), question.end());
 		digAnswer answer;
-		const programRun::captured run = programRun::capture(command);
+		bool hasWaited = false;
 		for(const std::string& line : text::split("\n", run.output)) {
 			if(!text::startsWith(line, ";")) {
 				if(!line.empty()) answer.records.push_back(recordOf(line));
@@ -83,7 +150,9 @@ namespace {
 			if(server) answer.server = (*server)[1];
 			const std::optional<regex::match> failure = regex::first(FAILURE, line);
 			if(failure && answer.failure.empty()) answer.failure = (*failure)[1];
+			if(failure && text::contains(line, "timed out")) hasWaited = true;
 		}
+		answer.timedOut = hasWaited && answer.status.empty();
 		// dig reports what stopped it before it asked, such as a server name that does not resolve, as an error.
 		if(answer.status.empty() && answer.failure.empty()) {
 			answer.failure = text::replace("dig: ", "", text::split("\n", text::trim(run.errors))[0]);
@@ -95,7 +164,7 @@ namespace {
 	// What dig gets for one name, asked one record type at a time.
 	class dnsLookup {
 	public:
-		const std::string name;
+		const dnsName name;
 		const Strings types;
 		// NOERROR when a question was answered so, else what the first got; '' when no server answered.
 		std::string status;
@@ -103,22 +172,27 @@ namespace {
 		long long milliseconds = 0;
 		std::string failure;
 
-		dnsLookup(const std::string& name, const Strings& types, const Strings& serverArguments);
+		dnsLookup(const dnsName& name, const Strings& types, const Strings& serverArguments);
 
 		std::vector<dnsRecord> records(const std::string& type) const { return byType.get(type).values(); }
 		// "2 A", "no MX", "SERVFAIL for TXT", "no answer for NS" or "SOA not asked".
 		std::string outcome(const std::string& type) const;
 		std::string outcomes() const;
-		// Whether what is not there for these types is known not to be.
+		// Whether what is not there for these types is known not to be: each was asked and answered, or there is no such
+		// name.
 		bool answers(const Strings& asked) const;
 		std::vector<dnsRecord> aliases() const { return aliasesByName.values(); }
 		// The name at the end of the alias chain.
 		std::string canonicalName() const;
 		Strings addresses() const;
-		bool asksAddresses() const { return text::isOneOf("A", types) || text::isOneOf("AAAA", types); }
+		// Those of A and AAAA that were to be asked.
+		Strings addressTypes() const;
 		bool isEmpty() const { return byType.empty() && aliasesByName.empty(); }
 
 	private:
+		static constexpr int WAIT_SECONDS = 2;
+		static constexpr int LONGER_WAIT_SECONDS = 4;
+
 		// The records of each type by their values.
 		orderedMap<std::string, orderedMap<std::string, dnsRecord>> byType;
 		// What each question asked got: NOERROR, SERVFAIL ..., '' for no answer.
@@ -126,25 +200,36 @@ namespace {
 		orderedMap<std::string, dnsRecord> aliasesByName;
 
 		Strings question(const std::string& type) const;
+		digAnswer answerFor(const std::string& type, digProgram& dig) const;
 		void take(const digAnswer& answer, const std::string& type);
 	};
 
 	// A first question that no server answers, or any that says the name does not exist, ends the lookup: the rest
 	// would repeat it. A server that fails for one type may answer for the next.
-	dnsLookup::dnsLookup(const std::string& name, const Strings& types, const Strings& serverArguments)
+	dnsLookup::dnsLookup(const dnsName& name, const Strings& types, const Strings& serverArguments)
 		: name(name), types(types) {
+		digProgram dig(serverArguments);
 		for(const std::string& type : types) {
-			const digAnswer answer = digAnswer::to(question(type), serverArguments);
+			const digAnswer answer = answerFor(type, dig);
 			take(answer, type);
 			if(status.empty() || answer.status == "NXDOMAIN") break;
 		}
 	}
 
+	// One lost datagram is no silent server: the first question is asked once more when it timed out, with a longer wait,
+	// and dig repeats a later one itself, as the server is known to answer by then.
+	digAnswer dnsLookup::answerFor(const std::string& type, digProgram& dig) const {
+		if(!statuses.empty()) return dig.ask(question(type), WAIT_SECONDS, 2);
+		const digAnswer answer = dig.ask(question(type), WAIT_SECONDS, 1);
+		if(!answer.timedOut) return answer;
+		return dig.ask(question(type), LONGER_WAIT_SECONDS, 1);
+	}
+
 	Strings dnsLookup::question(const std::string& type) const {
-		if(type == "PTR" && networkTarget::isAddress(name)) return {"-x", name};
+		if(type == "PTR" && networkTarget::isAddress(name.asked)) return {"-x", name.asked};
 		// Without -q, dig takes a name such as -f/some/file for an option, and sends the lines of that file as
 		// questions.
-		return {"-q", name, "-t", type};
+		return {"-q", name.asked, "-t", type};
 	}
 
 	// A CNAME answering a question for another type is a link of the name's alias chain.
@@ -182,11 +267,19 @@ namespace {
 	bool dnsLookup::answers(const Strings& asked) const {
 		if(status == "NXDOMAIN") return true;
 		return std::all_of(asked.begin(), asked.end(),
-			[&](const std::string& type) { return !text::isOneOf(type, types) || statuses.get(type) == "NOERROR"; });
+			[&](const std::string& type) { return statuses.get(type) == "NOERROR"; });
+	}
+
+	Strings dnsLookup::addressTypes() const {
+		Strings asked;
+		for(const std::string& type : ADDRESS_TYPES) {
+			if(text::isOneOf(type, types)) asked.push_back(type);
+		}
+		return asked;
 	}
 
 	std::string dnsLookup::canonicalName() const {
-		std::string last = name;
+		std::string last = name.asked;
 		const std::size_t links = aliasesByName.size();
 		for(std::size_t step = 0; step < links && aliasesByName.has(last); step++) last = aliasesByName.get(last).value;
 		return last;
@@ -224,7 +317,11 @@ namespace {
 		// What a server said in place of records: "not in DNS (NXDOMAIN from ...)", and of an alias where it leads.
 		std::string refusal() const;
 		void writeAddressNote() const;
-		std::string hostsWarning() const;
+		std::string hostsNote() const;
+		// "A" or "AAAA" when only that one was asked for, else ''.
+		std::string onlyFamily() const;
+		// The addresses /etc/hosts has of the families asked for.
+		Strings comparedHosts() const;
 		std::string dnsSays(const Strings& addresses) const;
 		void writeRecords(const std::string& type) const;
 		static std::string rowText(const std::string& type, const std::string& value, const std::string& after);
@@ -249,27 +346,28 @@ namespace {
 	}
 
 	std::string dnsReport::unresolvedSentence() const {
-		if(!lookup.failure.empty()) return lookup.name + ": no DNS server answered (" + lookup.failure + ")";
+		const std::string name = lookup.name.shown();
+		if(!lookup.failure.empty()) return name + ": no DNS server answered (" + lookup.failure + ")";
 		if(lookup.status == "NXDOMAIN") {
-			return lookup.name + " does not exist in DNS (NXDOMAIN from " + answeredBy()
+			return name + " does not exist in DNS (NXDOMAIN from " + answeredBy()
 				+ ") and /etc/hosts does not map it, so nothing on this machine resolves it; a dev site with no DNS is"
 				" reached by its IP plus a Host header" + toolMentions::advice(" (ft_http host=)");
 		}
 		if(lookup.status == "NOERROR" && !lookup.answers(lookup.types)) {
-			return lookup.name + ": no records found: " + lookup.outcomes() + " (answered by " + answeredBy() + ")";
+			return name + ": no records found: " + lookup.outcomes() + " (answered by " + answeredBy() + ")";
 		}
 		if(lookup.status == "NOERROR") {
 			// A, AAAA or MX.
 			std::string types = text::join(", ", Strings(lookup.types.begin(), lookup.types.end() - 1));
 			if(!types.empty()) types += " or ";
-			return lookup.name + " exists but has no " + types + lookup.types.back()
+			return name + " exists but has no " + types + lookup.types.back()
 				+ " records (answered by " + answeredBy() + ")";
 		}
-		return lookup.name + ": " + answeredBy() + " answered " + lookup.status + ", with no records";
+		return name + ": " + answeredBy() + " answered " + lookup.status + ", with no records";
 	}
 
 	std::string dnsReport::summary() const {
-		std::string text = lookup.name + ": ";
+		std::string text = lookup.name.shown() + ": ";
 		if(!lookup.failure.empty()) return text + "no DNS server answered (" + lookup.failure + "); /etc/hosts maps it";
 		if(lookup.status != "NOERROR") {
 			text += refusal();
@@ -294,22 +392,60 @@ namespace {
 	// by name.
 	void dnsReport::writeAddressNote() const {
 		if(!hosts.empty()) {
-			ftReport::note(hostsWarning());
+			ftReport::note(hostsNote());
 			return;
 		}
-		if(!lookup.asksAddresses() || !lookup.addresses().empty() || !lookup.answers(ADDRESS_TYPES)) return;
-		ftReport::note(lookup.name + " has no address in DNS, so nothing reaches it by name without an"
+		if(lookup.addressTypes().empty() || !lookup.addresses().empty() || !lookup.answers(ADDRESS_TYPES)) return;
+		ftReport::note(lookup.name.shown() + " has no address in DNS, so nothing reaches it by name without an"
 			" /etc/hosts entry; a dev site is reached by its IP plus a Host header"
 			+ toolMentions::advice(" (ft_http host=)"));
 	}
 
+	std::string dnsReport::onlyFamily() const {
+		const Strings asked = lookup.addressTypes();
+		if(asked.size() != 1) return "";
+		return asked[0];
+	}
+
+	Strings dnsReport::comparedHosts() const {
+		const std::string family = onlyFamily();
+		if(family.empty()) return hosts;
+		Strings compared;
+		for(const std::string& address : hosts) {
+			if(text::contains(address, ":") == (family == "AAAA")) compared.push_back(address);
+		}
+		return compared;
+	}
+
+	// The addresses by their bytes, as ::1 may be written 0:0:0:0:0:0:0:1 too; what is no address stays as it is.
+	std::set<std::string> distinctAddresses(const Strings& addresses) {
+		std::set<std::string> distinct;
+		for(const std::string& address : addresses) {
+			const std::string bytes = networkTarget::addressBytes(address);
+			if(bytes.empty()) {
+				distinct.insert(address);
+			} else {
+				distinct.insert(bytes);
+			}
+		}
+		return distinct;
+	}
+
 	// /etc/hosts wins over DNS for every program here, and for nothing anywhere else.
-	std::string dnsReport::hostsWarning() const {
-		const std::string mapped = "/etc/hosts maps " + lookup.name + " to " + text::join(", ", hosts);
+	std::string dnsReport::hostsNote() const {
+		const std::string mapped = "/etc/hosts maps " + lookup.name.shown() + " to " + text::join(", ", hosts);
 		const Strings dnsAddresses = lookup.addresses();
-		const bool isSame = std::is_permutation(hosts.begin(), hosts.end(), dnsAddresses.begin(), dnsAddresses.end());
-		if(lookup.asksAddresses() && isSame) return mapped + ", the same addresses DNS gives";
-		std::string local = text::join(", ", systemResolver::lookup(lookup.name).addresses);
+		const Strings asked = lookup.addressTypes();
+		const std::string family = onlyFamily();
+		const std::set<std::string> here = distinctAddresses(comparedHosts());
+		if(!asked.empty() && here == distinctAddresses(dnsAddresses)) {
+			if(family.empty()) return mapped + ", the same addresses DNS gives";
+			if(!here.empty()) return mapped + ", with the same " + family + " addresses DNS gives";
+			if(lookup.status == "NOERROR" && lookup.answers(asked)) {
+				return mapped + "; neither it nor DNS has an " + family + " address for the name";
+			}
+		}
+		std::string local = text::join(", ", systemResolver::lookup(lookup.name.asked).addresses);
 		if(local.empty()) local = "nothing";
 		return "WARNING: " + mapped + ", so programs on this machine get " + local
 			+ " (getent ahosts) while " + dnsSays(dnsAddresses)
@@ -318,20 +454,37 @@ namespace {
 
 	std::string dnsReport::dnsSays(const Strings& addresses) const {
 		if(!lookup.failure.empty()) return "no DNS server answered";
-		if(!lookup.asksAddresses()) return "DNS was not asked for addresses";
-		if(addresses.empty() && !lookup.answers(ADDRESS_TYPES)) return "DNS did not answer for its addresses";
-		if(addresses.empty()) return "DNS has no address for it";
-		return "DNS gives " + text::join(", ", addresses);
+		const Strings asked = lookup.addressTypes();
+		if(asked.empty()) return "DNS was not asked for addresses";
+		// "AAAA " before what is said of that family alone.
+		std::string family = onlyFamily();
+		if(!family.empty()) family += " ";
+		if(!addresses.empty()) return "DNS gives " + family + text::join(", ", addresses);
+		if(!lookup.answers(asked)) return "DNS did not answer for its " + family + "addresses";
+		if(lookup.status == "NXDOMAIN") return "DNS has no address for it";
+		return "DNS has no " + family + "address for it";
 	}
 
+	// The data has every record. A value is cut among those of other types only: who asks for one type reads it whole.
 	void dnsReport::writeRecords(const std::string& type) const {
 		const std::vector<dnsRecord> records = lookup.records(type);
 		const std::size_t count = records.size();
-		for(std::size_t index = 0; index < std::min(count, MOST_PER_TYPE); index++) {
+		std::size_t cut = 0;
+		for(std::size_t index = 0; index < count; index++) {
 			const dnsRecord& record = records[index];
-			const std::string shown = utf8Text::clipped(record.value, VALUE_CLIP);
-			ftReport::row(rowText(type, shown, "ttl " + std::to_string(record.ttl)),
-				rawValue(record) + "\t" + type + "\n");
+			const std::string data = rawValue(record) + "\t" + type + "\n";
+			if(index >= MOST_PER_TYPE) {
+				ftReport::row("", data);
+				continue;
+			}
+			std::string shown = record.value;
+			if(lookup.types.size() > 1) shown = utf8Text::clipped(shown, VALUE_CLIP);
+			if(shown != record.value) cut++;
+			ftReport::row(rowText(type, shown, "ttl " + std::to_string(record.ttl)), data);
+		}
+		if(cut == 1) ftReport::note("1 " + type + " value cut; type=" + type + " shows it whole");
+		if(cut > 1) {
+			ftReport::note(std::to_string(cut) + " " + type + " values cut; type=" + type + " shows them whole");
 		}
 		if(count > MOST_PER_TYPE) {
 			ftReport::note(std::to_string(count - MOST_PER_TYPE) + " more " + type + " records not shown");
@@ -374,9 +527,14 @@ namespace {
 		fail("unknown record type '" + flags.text("--type") + "'; ft dns asks for " + text::join(", ", KNOWN_TYPES));
 	}
 
+	// The server may be given as dig and the answers here write it too: 10.0.0.2#53, ::1#53.
 	Strings serverArguments(const std::string& server) {
+		static const std::string PLACE_OF_DIG = "~^\\[?([^#\\[\\]/\\s]+)\\]?#(.+)$~";
 		if(server.empty()) return {};
-		const networkTarget target = networkTarget::parse(server, "", DNS_PORT);
+		std::string place = server;
+		const std::optional<regex::match> written = regex::first(PLACE_OF_DIG, server);
+		if(written) place = networkTarget::endpoint((*written)[1], (*written)[2]);
+		const networkTarget target = networkTarget::parse(place, "", DNS_PORT);
 		return {"@" + target.host, "-p", std::to_string(target.port)};
 	}
 }
@@ -434,14 +592,13 @@ Json dnsCommand::spec() const {
 int dnsCommand::run(const Strings& arguments) {
 	const auto [flags, given] = argParser::parseSpec(spec(), arguments);
 	if(given.size() != 1) fail(USAGE);
-	const std::string name = text::trimRight(text::lower(text::trim(given[0])), ".");
-	if(name.empty()) fail(USAGE);
+	const dnsName name = dnsName::of(given[0]);
 	const std::string server = text::trim(flags.text("--server"));
-	const Strings types = typesFor(flags, name);
+	const Strings types = typesFor(flags, name.asked);
 	const dnsLookup lookup(name, types, serverArguments(server));
 	std::string resolverNote;
 	if(server.empty()) resolverNote = ", the nameserver in /etc/resolv.conf";
 	Strings hosts;
-	if(!networkTarget::isAddress(name)) hosts = hostsFile::addresses(name);
+	if(!networkTarget::isAddress(name.asked)) hosts = hostsFile::addresses(name.asked);
 	return dnsReport(lookup, hosts, resolverNote).write();
 }

@@ -55,19 +55,20 @@ namespace wallClock {
 	std::string format(std::string_view pattern, long long epoch, const std::string& zone = "");
 
 	bool isZone(const std::string& name);
-	// The zone that is so many seconds east of UTC: "+05:30" for 19800. Seconds past the minute are dropped.
+	// The zone that is so many seconds east of UTC: "+05:30" for 19800, "-00:44:30" for -2670.
+	// isZone() knows only those of whole minutes.
 	std::string offsetZone(int seconds);
 	// Whether it is a zone written out for TZ as POSIX has it, such as "EST5EDT,M3.2.0,M11.1.0".
 	bool isRule(const std::string& zone);
 	// The current zone names, less the old ones ("US/Eastern"), in byte order.
 	Strings zoneNames();
-	// These, the old ones and every other the system has a file for.
-	Strings allZoneNames();
-	// The name of the zone ft shows dates in, UTC when the machine has none.
+	// These, the old ones and every other the system has a file for. The files are read once, by the first call.
+	const Strings& allZoneNames();
+	// The zone ft shows dates in: that of FT_ZONE, else machineZone().
 	std::string localZone();
-	// The zone of this machine's own clock: TZ, else the one /etc/localtime links to, UTC when it has none. The path of
-	// a file that belongs to no named zone is answered as it is.
-	std::string machineZone();
+	// The zone of this machine's own clock: TZ, else the one its localtime file links to or is a copy of, UTC when it
+	// has none. The path of a file that belongs to no named zone is answered as it is, which at() takes as a zone.
+	std::string machineZone(const std::string& localtime = "/etc/localtime");
 	// What TZ holds when a date or the machine's zone was asked of it and it names no zone, '' otherwise. Such dates are
 	// in UTC, as in every program that uses the C library.
 	std::string unknownTz();

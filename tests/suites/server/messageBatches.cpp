@@ -1,5 +1,4 @@
 // Several messages in one line, as a client of the protocol version 2025-03-26 may send them.
-#include "files.h"
 #include "serverChecks.h"
 #include "wallClock.h"
 
@@ -28,15 +27,18 @@ namespace {
 	}
 
 	void takenBackInside(testCase& test) {
-		mcpClient server(serverChecks::atHome(test));
-		const Json slow = serverChecks::programCall("python3", {"-c", "import time; time.sleep(1)"});
-		const Json written = Json::object({{"file", "queued.txt"}, {"content", "x"}});
-		server.write(batchOf({callOf(1, "ft_exec", slow), callOf(2, "ft_write", written),
+		const serverChecks::endlessCalls calls(test);
+		mcpClient server(calls.options());
+		const Json written = Json::object({{"file", "edited.php"}, {"content", "<?php\n"}, {"force", true}});
+		server.write(batchOf({callOf(1, "ft_batch", calls.edit()), callOf(2, "ft_write", written),
 			R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}})",
 			mcpClient::line(3, "tools/list")}));
-		test.same("a batch runs its calls in turn", server.nextReply()["id"], 1);
-		test.same("and one that it takes back itself gets no reply", server.nextReply()["id"], 3);
-		test.check("nor does it run", !files::isFile("queued.txt"));
+		test.same("a request of a batch does not wait for the calls before it", server.nextReply()["id"], 3);
+		if(!calls.comesToRun()) test.stop("the edit is not checked");
+		server.write(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})");
+		server.write(callOf(4, "ft_show", Json::object({{"file", "edited.php"}})));
+		test.same("and a call that it takes back itself gets no reply", server.nextReply()["id"], 4);
+		test.check("nor does it run", !calls.isEditMade());
 	}
 
 	void noMessage(testCase& test) {

@@ -18,7 +18,7 @@ namespace {
 	// Those of them that take the next word as their value.
 	const Strings VALUED = {"--type", "--default", "--url", "--value"};
 	// A word that says a key holds a secret, and the rest of its name.
-	const std::string SECRET_NAME = "(?:token|secret|pass|extraheader|cookie|credential|apikey|privatekey)";
+	const std::string SECRET_NAME = "(?:token|secret|pass|extraheader|cookie|credential|api-?key|private-?key|access-?key)";
 	const std::string SECRET_KEY = "~" + SECRET_NAME + "~i";
 	const std::string SECRET_PAIR = "~^(.*?" + SECRET_NAME + "[^\\s=]*[= ]).+$~i";
 	// Up to the last @ before the path, as a password may hold one.

@@ -103,6 +103,12 @@ namespace {
 		test.same("a test ends its programs though the runner ignores the signals", answer.exit, 0);
 	}
 
+	// Else ft takes the session of whoever runs the tests for that of its caller.
+	void ownSession(testCase& test) {
+		test.same("a test leads its session", ::getsid(0), ::getpid());
+		test.same("and its group, which ends with it", ::getpgrp(), ::getpid());
+	}
+
 	void unusableFolders(testCase& test) {
 		test.makeFolder("with space");
 		startedProgram spaced = runnerIn(test.pathOf("with space"));
@@ -184,7 +190,7 @@ namespace {
 	const testGroup GROUP("testLibrary", {{"started programs", startedPrograms},
 		{"what the system refuses", whatTheSystemRefuses}, {"environments", environments},
 		{"an interrupted run", interruptedRun}, {"a run with ignored signals", ignoredSignals},
-		{"unusable temporary folders", unusableFolders},
+		{"a test has a session of its own", ownSession}, {"unusable temporary folders", unusableFolders},
 		{"measured calls", measuredCalls}, {"servers", servers},
 		{"archives", archives}, {"access lists", accessControl}});
 }

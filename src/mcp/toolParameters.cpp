@@ -1,6 +1,7 @@
 #include "toolParameters.h"
 
 #include "copiedQuotes.h"
+#include "ftApp.h"
 #include "ftSchema.h"
 #include "givenValue.h"
 #include "regex.h"
@@ -14,6 +15,7 @@ namespace {
 	const std::string SHARED = "base";
 	const std::string ONE_FILE = "file";
 	const std::string SAVED_OUTPUT = "as";
+	const std::string INPUT = "stdin";
 	// "ft: usage: ft kill [flags] [pid...]: give a pattern, pids, or both", with what follows the form of the call.
 	const std::string USAGE = "~^(?:ft: )?usage: ft (?:[^:]|:(?! ))*(?:: (.+))?$~s";
 
@@ -26,6 +28,42 @@ namespace {
 	bool isTrue(const Json& flag) {
 		static const Json::List values = {true, "true", 1, "1"};
 		return std::ranges::find(values, flag) != values.end();
+	}
+
+	// A parameter given as null is not given, so it stands in the way of no other name for it.
+	void dropNulls(const mcpTool& tool, Json& arguments) {
+		for(const std::string& name : givenValue::keys(arguments)) {
+			if(tool.takes(name) && std::as_const(arguments)[name].isNull()) arguments.fields().erase(name);
+		}
+	}
+
+	// sort=false for an optional text is that text not given. A required text and stdin are what the tool works on, so
+	// there a false is left to be refused.
+	void dropFalseTexts(const mcpTool& tool, Json& arguments) {
+		const Strings required = tool.inputSchema["required"].texts();
+		for(const std::string& name : givenValue::keys(arguments)) {
+			if(std::as_const(arguments)[name] != Json(false) || tool.parameters()[name]["type"] != Json("string")) continue;
+			if(name != INPUT && !text::isOneOf(name, required)) arguments.fields().erase(name);
+		}
+	}
+
+	// Whether true switches on the mode that a path parameter names the folder of, as ft_link takes broken=true.
+	bool isMode(const mcpTool& tool, const std::string& name) {
+		const ftCommand* command = ftApp::commandNamed(mcpTool::stepName(tool.name));
+		if(command == nullptr) return false;
+		const Json spec = command->spec();
+		const Json& definition = spec["params"][name];
+		return definition["cli"] == Json("positional") && definition.has("flag");
+	}
+
+	// The schema's parameters less the modes that are given as true, which are no text by mistake.
+	Json withoutModes(const mcpTool& tool, const Json& arguments) {
+		Json parameters = tool.parameters();
+		for(const auto& [name, given] : arguments.fields()) {
+			const bool isTrueText = given == Json(true) && tool.parameters()[name]["type"] == Json("string");
+			if(isTrueText && isMode(tool, name)) parameters.fields().erase(name);
+		}
+		return parameters;
 	}
 
 	// The file set's other name when the tool declares it and not the given one; '' otherwise.
@@ -58,6 +96,7 @@ namespace {
 toolParameters::reading toolParameters::named(const Json& arguments) const {
 	reading read;
 	read.arguments = arguments;
+	if(!takesAnyName()) dropNulls(tool, read.arguments);
 	renameFileSet(tool, read.arguments);
 	readOneFile(read.arguments);
 	readSynonyms(read);
@@ -139,7 +178,8 @@ void toolParameters::readValues(reading& read) const {
 	const copiedQuotes::reading bare = copiedQuotes::unquoted(tool.parameters(), read.arguments);
 	read.arguments = bare.values;
 	givenValue::append(read.notes, bare.notes);
-	std::string problem = schemaTypes::readScalars(read.arguments, tool.parameters());
+	if(!takesAnyName()) dropFalseTexts(tool, read.arguments);
+	std::string problem = schemaTypes::readScalars(read.arguments, withoutModes(tool, read.arguments));
 	if(problem.empty()) problem = schemaTypes::unknownChoice(read.arguments, tool.parameters());
 	// Such a tool knows better what a value was meant as: a map of files under a switch, say.
 	if(!takesAnyName()) read.problem = problem;

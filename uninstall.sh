@@ -75,25 +75,56 @@ sayIfNothingIsThere() {
 # turnOff <program> <word for off>: takes the entries of the program here out of Claude Code's settings, and leaves
 # those of another installation. A program that fails at that is not removed, as Claude Code would go on calling it.
 turnOff() {
-	switch=$bin/$1
-	if ! [ -x "$switch" ]; then
-		hasEntries "$1" || return 0
-		# The build that installed it can do the same.
-		switch=$root/build/$1
-		[ -x "$switch" ] || fail "$bin/$1 is gone, but $settings has its entries, and $1 is what takes" \
-			"them out. Install it again with $(installCommand "$1"), then run this again; no program is removed"
+	program=$1
+	action=$2
+	set -- "$action" --calling "$bin/$program"
+	# The entries that a link to what was built wrote name the build.
+	if isLinkToBuild "$program"; then set -- "$@" --calling "$root/build/$program"; fi
+	[ $isDry = no ] || set -- "$@" --dry-run
+	if ! [ -x "$bin/$program" ]; then
+		hasEntries "$program" || return 0
+		[ -x "$root/build/$program" ] || {
+			settleEntriesWithoutProgram "$program"
+			return 0
+		}
 	fi
-	dryRun=
-	[ $isDry = no ] || dryRun=--dry-run
-	# shellcheck disable=SC2086 # No word when it is empty.
-	if said=$("$switch" "$2" --calling "$(pathsHere "$1")" $dryRun 2>&1 </dev/null); then
-		[ -z "$said" ] || printf '%s\n' "$said" | withoutPreview
+	# The build that installed it can do the same.
+	asked=
+	for switch in "$bin/$program" "$root/build/$program"; do
+		[ -x "$switch" ] || continue
+		asked=${asked:-$switch}
+		if said=$("$switch" "$@" 2>&1 </dev/null); then
+			[ -z "$said" ] || printf '%s\n' "$said" | withoutPreview
+			return 0
+		fi
+		isOlder "$said" || break
+	done
+	hasEntries "$program" || return 0
+	[ -z "$said" ] || echo "$said" >&2
+	if isOlder "$said"; then
+		fail "$program is older than this script, which can therefore not tell the entries of this installation from" \
+			"others in $settings. Install this version with $(installCommand "$program"), or take all entries of" \
+			"$program out with '$(asShellWord "$asked") off'. Then run this again; no program is removed"
+	fi
+	fail "'$program $action' did not work, and $settings names $program. Take its entries out first;" \
+		"no program is removed"
+}
+
+# Whether a program said that it does not know --calling, as one built before 1.0.0 was published does.
+isOlder() {
+	case $1 in
+		*'there is no option --calling'*) return 0 ;;
+	esac
+	return 1
+}
+
+settleEntriesWithoutProgram() {
+	if areEntriesOfOthers "$1"; then
+		echo "kept: the entries of $1 in $settings, which call the $1 of another installation"
 		return 0
 	fi
-	hasEntries "$1" || return 0
-	[ -z "$said" ] || echo "$said" >&2
-	fail "'$1 $2' did not work, and $settings names $1. Take its entries out first;" \
-		"no program is removed"
+	fail "$bin/$1 is gone, but $settings has its entries, and $1 is what takes them out. Install it again with" \
+		"$(installCommand "$1"), then run this again; no program is removed"
 }
 
 # A dry run of leanft and one of ft-hook each show the settings as they would be without the entries of that program
@@ -126,14 +157,32 @@ hasEntries() {
 	[ "$1" = leanft ] && isThere "$claudeFolder/leanft.json"
 }
 
-# The paths by which the settings may call the program here, with a : between them. When it is a link to what was built,
-# the entries it wrote name the build.
-pathsHere() {
-	if [ "$(realFile "$bin/$1")" = "$(realFile "$root/build/$1")" ]; then
-		echo "$bin/$1:$root/build/$1"
-	else
-		echo "$bin/$1"
-	fi
+# Whether each entry names a program that is there, and so, when there is none here, that of another installation. A path
+# that cannot be read for certain is none.
+areEntriesOfOthers() {
+	called=$(calledPrograms "$1")
+	[ -n "$called" ] || return 1
+	printf '%s\n' "$called" | while IFS= read -r path; do
+		# shellcheck disable=SC2016 # The settings hold these words.
+		case $path in
+			/*) ;;
+			'~/'* | '$HOME/'* | '${HOME}/'*) path=$HOME/${path#*/} ;;
+			*) exit 1 ;;
+		esac
+		if ! [ -f "$path" ] || ! [ -x "$path" ]; then exit 1; fi
+	done
+}
+
+# The path of the program in each hook and in the record of leanft, a line each.
+calledPrograms() {
+	grep -Eo "('[^']*|[^][:space:]\"'\\\\=;&|()\`]*)$1$(hookWords "$1")" "$settings" 2>/dev/null |
+		sed -E "s|^'||; s|^(.*$1).*|\\1|"
+	[ "$1" = leanft ] || return 0
+	sed -n 's/.*"program": *"\([^"]*\)".*/\1/p' "$claudeFolder/leanft.json" 2>/dev/null || return 0
+}
+
+isLinkToBuild() {
+	[ "$(realFile "$bin/$1")" = "$(realFile "$root/build/$1")" ]
 }
 
 # Without the links in its path; as it is when it is not there.

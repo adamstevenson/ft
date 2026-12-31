@@ -3,6 +3,7 @@
 #include "fail.h"
 #include "files.h"
 #include "settingsFile.h"
+#include "wording.h"
 
 namespace {
 	const std::string USAGE = "ft-mcp takes no arguments, or --sandbox [<folder>] [--read <path>]... "
@@ -45,6 +46,7 @@ serverSandbox serverSandbox::of(const Strings& arguments) {
 	while(!words.isAtEnd()) {
 		const std::string option = words.take();
 		if(option == "--sandbox") {
+			if(given.asked) fail(option + " is given twice; --write adds a folder");
 			given.asked = true;
 			if(!words.isAtEnd() && !words.isAtOption()) given.asWalls.folder = words.takePath(option);
 		} else if(option == "--read") {
@@ -71,9 +73,16 @@ Strings serverSandbox::uselessTools() const {
 std::string serverSandbox::instructions() const {
 	if(!asked) return "";
 	Strings writable = asWalls.writable;
-	writable.insert(writable.begin(), {asWalls.folder, "$TMPDIR"});
-	std::string words = "You are in a sandbox: only " + text::join(", ", writable) + " can be written, the rest of the "
-		"home folder cannot be read";
-	if(!asWalls.hasNetwork) words += ", there is no network and no ft_" + text::join(", ft_", NETWORK_TOOLS);
+	// By its path, as no tool puts the value of a variable in its place.
+	writable.insert(writable.begin(), {asWalls.folder, files::temporaryFolder() + " ($TMPDIR)"});
+	std::string words = "You are in a sandbox: only " + briefList::of(writable) + " can be written; ";
+	// Short, as with the paths and the other instructions it has to stay below servedInstructions::MOST_CHARACTERS.
+	const std::string others = "else only system folders and those on PATH";
+	if(asWalls.readable.empty()) {
+		words += others + " can be read";
+	} else {
+		words += briefList::of(asWalls.readable) + " can be read, " + others;
+	}
+	if(!asWalls.hasNetwork) words += "; no network and no ft_" + text::join(", ft_", NETWORK_TOOLS);
 	return words + "; programs end with the session. ";
 }

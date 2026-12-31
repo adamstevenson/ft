@@ -34,6 +34,10 @@ namespace {
 	constexpr std::size_t SHOWN_BEFORE_PROBLEM = 60;
 	// The room kept for the notes on what was left out of a long report.
 	constexpr std::size_t CUT_NOTES_BYTES = 300;
+	// How many edits a note on their unknown fields names.
+	constexpr std::size_t MOST_EDITS_NAMED = 5;
+	// JSON writes no byte of a text with more than these, as \u0001.
+	constexpr std::size_t MOST_ESCAPED_BYTES = 6;
 	// The switches of an edit, and those beside the files, as schemaTypes reads them.
 	const Json EDIT_SWITCHES = switchesNamed({"all", "regex"});
 	const Json CALL_SWITCHES = switchesNamed(SWITCHES);
@@ -43,6 +47,8 @@ namespace {
 	const std::string DROPPED_BACKSLASH = R"re(~"with"\s*:\s*"(?:[^"\\]|\\.)*?(?<!\\)((?:\\\\)+)\\/~s)re";
 	// What follows a file's list when the next file was written inside the same string.
 	const std::string NEXT_FILE = "~^.?\\s*,?\\s*\"([^\"\\n]{1,200})\"\\s*[:>]~s";
+	// The first line of a failed edit in the reason ft gives for a file, and not of what it says besides.
+	const std::string FAILED_EDIT = "~^  #\\d+ (?!besides that: )~m";
 
 	struct batch {
 		// The call's own, with a map given under some key laid out at the top.
@@ -52,8 +58,12 @@ namespace {
 		Strings files;
 		// How many edits each file has so far, by its whole path.
 		std::unordered_map<std::string, std::size_t> editCounts;
-		// The files given without an operation, as the report lists what failed.
+		// The files given with an empty list of operations, by their whole paths.
+		Strings emptied;
+		// Those of them that no edit of the call is for, as the report lists what failed.
 		Json::List refused;
+		// What is said of the fields no edit has, each with the edits that gave them.
+		orderedMap<std::string, Strings> unusedFields;
 		// How the call was read where it was not as described.
 		Strings notes;
 
@@ -68,7 +78,8 @@ namespace {
 
 	// Whether the name is one of a switch written otherwise, as dry_run, dryRun and expandAll are.
 	bool isLikeSwitch(const std::string& name) {
-		static const std::string LIKE_SWITCH = "~^(?:dry|expand|allow_?invalid|preview|simulate)~i";
+		static const std::string LIKE_SWITCH = "~^[\\s-]*(?:(?:is|do|as)[\\s_-]?)?"
+			"(?:dry|expand|allow[\\s_-]?invalid|preview|simulate)~i";
 		return regex::matches(LIKE_SWITCH, name);
 	}
 
@@ -90,8 +101,22 @@ namespace {
 		}
 	}
 
+	// What is said of the fields an edit does not have, '' for none. A switch that is off asked for nothing.
+	std::string unusedFieldWords(const Json& edit) {
+		Strings unused;
+		for(const auto& [name, value] : edit.fields()) {
+			if(value.isNull() || text::isOneOf(name, SWITCHES) || text::isOneOf(name, EDIT_FIELDS)) continue;
+			if(isLikeSwitch(name) && !value.truthy()) continue;
+			unused.push_back(name);
+		}
+		if(unused.empty()) return "";
+		if(unused.size() == 1) return unused[0] + " is no field of an edit and was not used";
+		return briefList::of(unused) + " are no fields of an edit and were not used";
+	}
+
 	void checkEdit(const Json& edit, const std::string& label) {
 		const std::string op = edit["op"].text();
+		if(op.empty()) fail(label + " needs an 'op', replace or delete");
 		if(op != "replace" && op != "delete") fail(label + " has unknown op '" + op + "' — use replace or delete");
 		// Every ft miss that was not spec ambiguity came through a line number, none through an anchor.
 		if(!edit["start"].isNull() || !edit["end"].isNull()) {
@@ -136,15 +161,22 @@ namespace {
 		const std::string problem = schemaTypes::readScalars(edit, EDIT_SWITCHES);
 		if(!problem.empty()) fail(label + ": " + problem);
 		checkEdit(edit, label);
+		const std::string unused = unusedFieldWords(edit);
+		if(!unused.empty()) unusedFields[unused].push_back(label);
 		edit["file"] = file;
 		edits.push_back(edit);
 		if(number == 1) files.push_back(file);
 	}
 
+	// Whether the value is one operation, also one that lacks its op.
+	bool isOperation(const Json& value) {
+		return !value["op"].isNull() || value["anchor"].isText() || value["with"].isText();
+	}
+
 	// One operation where a list of them is meant is that list.
 	Json listedOps(const Json& given) {
 		const Json ops = pastedJson::orDecoded(given);
-		if(!ops["op"].isNull()) return Json::list({ops});
+		if(isOperation(ops)) return Json::list({ops});
 		return ops;
 	}
 
@@ -201,13 +233,28 @@ namespace {
 		return "\"" + key + "\"";
 	}
 
-	// Whether the value is a map keyed by file path, each value that file's list of operations or one of them, as they
-	// are or as JSON: the shape of the whole batch.
+	// Whether the value is a file's list of operations or one of them, as they are or as JSON.
+	bool isFileEntry(const Json& value) {
+		const Json ops = pastedJson::orDecoded(value);
+		return ops.isList() || (ops.isObject() && (ops.size() == 0 || isOperation(ops)));
+	}
+
+	// Whether the value is a map keyed by file path, each value such an entry: the shape of the whole batch.
 	bool isFileMap(const Json& value) {
 		return value.size() > 0 && value.isObject() && std::ranges::all_of(value.fields(), [](const auto& field) {
-			const Json ops = pastedJson::orDecoded(field.second);
-			return ops.isList() || (ops.isObject() && (ops.size() == 0 || !ops["op"].isNull()));
+			return isFileEntry(field.second);
 		});
+	}
+
+	// Names the first field that keeps an object from being such a map, for a refusal; '' for any other value.
+	std::string strayFieldWords(const Json& value) {
+		for(const auto& [name, held] : value.fields()) {
+			if(isFileEntry(held)) continue;
+			const std::string start = "; nothing was written: " + quoted(name) + " inside it ";
+			if(text::isOneOf(name, CONTROLS)) return start + "goes beside the files, as a parameter of its own";
+			return start + "holds no list of operations" + jsonProblem(held);
+		}
+		return "";
 	}
 
 	// Adds the fields of the map found under a key to the arguments.
@@ -275,7 +322,8 @@ namespace {
 				layOut(batch.arguments, held, name);
 			} else if(isWrapper && !held.isNull()) {
 				if(!held.items().empty()) fail(quoted(name) + " must be a MAP keyed by file path, not a list of operations");
-				fail(quoted(name) + " must be the map " + MAP_SHAPE + ", or that map as a JSON string" + jsonProblem(held));
+				fail(quoted(name) + " must be the map " + MAP_SHAPE + ", or that map as a JSON string" + jsonProblem(held)
+					+ strayFieldWords(held));
 			}
 		}
 	}
@@ -312,6 +360,11 @@ namespace {
 			"nothing was written");
 	}
 
+	[[noreturn]] void refuseParameter(const std::string& name) {
+		fail(quoted(name) + " is no parameter of ft_batch, so nothing was written; its switches are "
+			+ text::join(", ", SWITCHES));
+	}
+
 	void addFileMap(batch& batch) {
 		const Json arguments = batch.arguments;
 		for(const auto& [file, given] : arguments.fields()) {
@@ -319,10 +372,7 @@ namespace {
 			const Json ops = listedOps(given);
 			const std::string label = quoted(file);
 			if(isStray(file, ops)) {
-				if(isTrueOrFalse(ops)) {
-					fail(label + " is no parameter of ft_batch, so nothing was written; its switches are "
-						+ text::join(", ", SWITCHES));
-				}
+				if(isTrueOrFalse(ops)) refuseParameter(file);
 				batch.notes.push_back(label + " was left out: it holds no operations, and every key but "
 					+ text::join(", ", CONTROLS) + " is a file path");
 				continue;
@@ -332,10 +382,7 @@ namespace {
 					+ jsonProblem(ops));
 			}
 			const std::string path = ftCall::resolvedPath(file, arguments["base"], "file " + label);
-			if(ops.size() == 0) {
-				batch.refused.push_back(Json::object({{"file", path},
-					{"reason", "its list of operations is empty; nothing was written to it"}}));
-			}
+			if(ops.size() == 0) batch.emptied.push_back(path);
 			for(const Json& edit : givenValue::list(ops)) {
 				if(!givenValue::isGroup(edit)) fail("an operation under " + label + " is not an object");
 				refuseOtherFile(edit, label, path, arguments["base"]);
@@ -344,12 +391,65 @@ namespace {
 		}
 	}
 
+	// A file may stand in the map with an empty list and have its edits elsewhere in the call.
+	void refuseEmptied(batch& batch) {
+		for(const std::string& path : batch.emptied) {
+			const bool isEdited = std::ranges::any_of(batch.files, [&](const std::string& file) {
+				return isSameFile(file, path);
+			});
+			if(isEdited) continue;
+			batch.refused.push_back(Json::object({{"file", path},
+				{"reason", "its list of operations is empty; nothing was written to it"}}));
+		}
+	}
+
+	// Reads every edit of the call. One that is malformed refuses all of them, which its refusal says: told of one file
+	// alone, a model sends only that one again and the edits of the others are lost.
+	void addEdits(batch& batch) {
+		const std::optional<ftError> error = failureOf([&]() {
+			addFlatEdits(std::as_const(batch.arguments), batch);
+			addFileMap(batch);
+		});
+		if(!error) return;
+		std::string message = error->message;
+		if(!text::contains(message, "nothing was written")) message += " — nothing was written to any file";
+		fail(message, error->exitCode);
+	}
+
+	void noteUnusedFields(batch& batch) {
+		for(const auto& [words, edits] : batch.unusedFields) {
+			batch.notes.push_back(briefList::of(edits, MOST_EDITS_NAMED) + ": " + words);
+		}
+	}
+
+	// The base is no file of the map, so operations under it would be dropped.
+	void refuseOperationsUnderBase(const Json& arguments) {
+		const Json base = pastedJson::orDecoded(arguments["base"]);
+		if(!givenValue::isGroup(base) || base.size() == 0) return;
+		fail("base is the folder that relative paths start from, and takes no operations; a file of that name is given as "
+			"./base — nothing was written");
+	}
+
 	// A map under a switch would turn the switch on and be lost itself.
 	void refuseMapUnderSwitch(const Json& arguments) {
 		for(const std::string& name : SWITCHES) {
 			if(!givenValue::isGroup(pastedJson::orDecoded(arguments[name]))) continue;
 			fail(name + " takes true or false; the map of files found under it belongs at the top level, beside " + name + ": "
 				+ MAP_SHAPE);
+		}
+	}
+
+	bool holdsOperations(const Json& value) {
+		const Json ops = listedOps(value);
+		return !ops.items().empty() && !ops.items().front()["op"].isNull();
+	}
+
+	// A key such as dry_run could be the caller's way to ask that nothing be written, whatever it holds. With
+	// operations under it, it is a file of that name.
+	void refuseMisspelledSwitches(const Json& arguments) {
+		for(const auto& [name, value] : arguments.fields()) {
+			if(text::isOneOf(name, CONTROLS) || name.find_first_of("./") != text::npos || !isLikeSwitch(name)) continue;
+			if(!holdsOperations(value)) refuseParameter(name);
 		}
 	}
 
@@ -362,12 +462,16 @@ namespace {
 		batch given;
 		given.arguments = arguments;
 		refuseMapUnderSwitch(arguments);
+		refuseMisspelledSwitches(arguments);
 		noteDroppedBackslashes(given);
 		takeApart(given);
 		unwrap(given);
+		refuseOperationsUnderBase(std::as_const(given.arguments));
+		refuseMisspelledSwitches(std::as_const(given.arguments));
 		readSwitches(given);
-		addFlatEdits(std::as_const(given.arguments), given);
-		addFileMap(given);
+		addEdits(given);
+		refuseEmptied(given);
+		noteUnusedFields(given);
 		return given;
 	}
 
@@ -407,21 +511,65 @@ namespace {
 		for(const Json& file : refused) report["failed"].push(file);
 	}
 
+	// The files that ft took the edits of and that changed by them, or those that did not.
+	Strings filesTaken(const Json& report, bool isChanged) {
+		Strings names;
+		for(const Json& file : report["written"].items()) {
+			if(file["changed"].truthy() == isChanged) names.push_back(file["file"].text());
+		}
+		return names;
+	}
+
 	std::string partlyRefusedWords(const Json& report) {
 		Strings names;
 		for(const Json& file : report["failed"].items()) names.push_back(file["file"].text());
+		const Strings unchanged = filesTaken(report, false);
+		std::string besides;
+		if(!unchanged.empty()) besides = "; " + briefList::of(unchanged) + " unchanged";
 		return "REFUSED IN PART: NOTHING was written to " + briefList::of(names) + "; send each file under failed again "
-			"with all its edits. " + quantity::of(report["written"].size(), "file", "files") + " written:";
+			"with all its edits. " + quantity::of(filesTaken(report, true).size(), "file", "files") + " written" + besides
+			+ ":";
 	}
 
-	// The report's list of files with as many of its entries as fit in the bytes left, at least one; those are used up.
+	// The reason up to the last line end within so many bytes, and how many failed edits are left out.
+	std::string shortenedReason(const std::string& reason, std::size_t bytes) {
+		if(reason.size() <= bytes) return reason;
+		std::size_t end = reason.rfind('\n', bytes);
+		if(end == text::npos) end = utf8Text::charStart(reason, bytes);
+		const std::string kept = reason.substr(0, end);
+		const long long hidden = regex::count(FAILED_EDIT, reason) - regex::count(FAILED_EDIT, kept);
+		if(hidden <= 0) return kept + "\n  … the rest is not shown";
+		return kept + "\n  … " + quantity::of(hidden, "more failure is", "more failures are") + " not shown";
+	}
+
+	// The entry of a file with as much of its reason as fits in so many bytes of JSON, which writes a text longer than
+	// it is.
+	Json withReasonCut(const Json& entry, std::size_t bytes) {
+		const std::string reason = entry["reason"].text();
+		std::size_t size = entry.plain().size();
+		if(size <= bytes || reason.empty()) return entry;
+		std::size_t room = std::min(reason.size(), bytes);
+		Json shorter = entry;
+		while(size > bytes && room > 0) {
+			shorter["reason"] = shortenedReason(reason, room);
+			size = shorter.plain().size();
+			const std::size_t excess = size - std::min(size, bytes);
+			room -= std::min(room, excess / MOST_ESCAPED_BYTES + 1);
+		}
+		return shorter;
+	}
+
+	// The report's list of files with as many of its entries as fit in the bytes left, at least one, whose reason is cut
+	// when it alone is too long; those bytes are used up.
 	Json firstEntries(const Json& entries, std::size_t& bytes) {
 		Json kept = Json::list();
 		for(const Json& entry : entries.items()) {
-			const std::size_t size = entry.plain().size() + 1;
+			Json shown = entry;
+			if(kept.size() == 0) shown = withReasonCut(entry, bytes - std::min<std::size_t>(bytes, 1));
+			const std::size_t size = shown.plain().size() + 1;
 			if(size > bytes && kept.size() > 0) break;
 			bytes -= std::min(size, bytes);
-			kept.push(entry);
+			kept.push(shown);
 		}
 		return kept;
 	}
@@ -452,7 +600,7 @@ namespace {
 		answer.notes = notes;
 		if(report["status"] == Json("failure")) {
 			answer.refusal = answer.body;
-			answer.isRefused = !report["written"].truthy();
+			answer.isRefused = filesTaken(report, true).empty();
 			if(!answer.isRefused) answer.verdict = partlyRefusedWords(report);
 		}
 		answer.within = [answer, report](std::size_t bytes) { return shortened(answer, report, bytes); };

@@ -19,14 +19,36 @@ namespace {
 		return holds("({_?@*#!$0123456789", next) || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z');
 	}
 
+	// Whether a $ starts $'x' or $"x", which a shell reads as one only outside quotes.
+	bool startsQuote(const std::string& line, std::size_t at) {
+		return line[at] == '$' && at + 1 < line.size() && holds("'\"", line[at + 1]);
+	}
+
 	// The shell syntax an unquoted character starts, '' for none.
 	std::string syntaxAt(const std::string& line, std::size_t at) {
 		const char letter = line[at];
 		if(letter == '\n') return "a line break";
-		if(startsExpansion(line, at)) return "$";
+		if(startsExpansion(line, at) || startsQuote(line, at)) return "$";
 		if(!holds(OPERATORS, letter)) return "";
 		if(at + 1 < line.size() && line[at + 1] == letter) return {letter, letter};
 		return {letter};
+	}
+
+	// The same for a character between double quotes, where a shell still expands and an operator is a character.
+	std::string syntaxInQuotesAt(const std::string& line, std::size_t at) {
+		if(line[at] == '`') return "`";
+		if(startsExpansion(line, at)) return "$";
+		return "";
+	}
+
+	// The folder as a glob that matches it alone.
+	std::string asGlob(const std::string& folder) {
+		std::string glob;
+		for(const char letter : folder) {
+			if(holds("\\*?[", letter)) glob += '\\';
+			glob += letter;
+		}
+		return glob;
 	}
 
 	// The line without the blanks around it, which part no words. One at its end that a backslash escapes belongs to
@@ -68,6 +90,7 @@ namespace {
 			} else if(letter == quote) {
 				quote = '\0';
 			} else if(quote != '\0') {
+				if(quote == '"' && found.syntax.empty() && !isInVerbatim()) found.syntax = syntaxInQuotesAt(line, at);
 				add(letter);
 			} else if(letter == '"' || letter == '\'') {
 				quote = letter;
@@ -134,7 +157,7 @@ std::string shellWords::expandedIn(const std::string& folder) const {
 	for(const std::string& pattern : patterns) {
 		if(pattern == "~" || text::startsWith(pattern, "~/")) return pattern;
 		std::string path = pattern;
-		if(!text::startsWith(pattern, "/")) path = folder + "/" + pattern;
+		if(!text::startsWith(pattern, "/")) path = asGlob(folder) + "/" + pattern;
 		if(!files::matching(path).empty()) return pattern;
 	}
 	return "";

@@ -24,11 +24,13 @@ std::string mcpCalls::firstLineOf(const mcpClient::reply& reply) {
 }
 
 Strings mcpCalls::sessionTexts(const std::vector<toolCall>& calls, const std::string& folder) {
-	Strings lines = {mcpClient::line(0, "initialize")};
-	for(const toolCall& call : calls) lines.push_back(mcpSuite::callLine(lines.size(), call.tool, call.arguments));
+	mcpClient server(mcpSuite::serverOptions(folder));
+	server.request("initialize", Json::object());
 	Strings texts;
-	for(const std::string& line : mcpSuite::stdioSession(lines, folder).lines) {
-		const Json message = Json::parse(line).value;
+	// Each is sent after the reply to the one before, as calls sent together run side by side.
+	for(const toolCall& call : calls) {
+		const Json message = server.request("tools/call",
+			Json::object({{"name", call.tool}, {"arguments", call.arguments}}));
 		if(message["result"]["content"].size() > 0) texts.push_back(mcpSuite::toolReply(message).text);
 	}
 	return texts;

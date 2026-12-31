@@ -12,12 +12,19 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <unistd.h>
 
 namespace {
 	// A job found gone with no record of its ending gets this long for its watcher to write one.
 	constexpr double ENDING_GRACE = 0.3;
 	const std::string LOST = "/lost";
 	const std::string RECORD = "/job.json";
+	const std::string ENDED = "/ended.json";
+	const std::string ENDING_ROOM = "/ending.room";
+	// More than an ending takes; the rest stays spaces.
+	constexpr std::size_t ENDING_BYTES = 512;
+	// What a folder's name may still hold beside "-" and 12 digits of a hash: the system takes 255 bytes.
+	constexpr std::size_t LONGEST_READABLE_NAME = 242;
 
 	std::string jobsFolder() {
 		return stateFolder::of("jobs");
@@ -38,6 +45,14 @@ namespace {
 		return Json::parse(files::read(file).value_or("")).value;
 	}
 
+	// Writes over the start of a file and leaves its size, so a full disk is no obstacle.
+	bool writeOver(const std::string& file, const std::string& content) {
+		const int descriptor = ::open(file.c_str(), O_WRONLY | O_CLOEXEC);
+		if(descriptor < 0) return false;
+		const bool isWhole = ::write(descriptor, content.data(), content.size()) == static_cast<ssize_t>(content.size());
+		return ::close(descriptor) == 0 && isWhole;
+	}
+
 	void readPid(backgroundJob& job) {
 		const Strings written = text::split(" ", files::read(job.folder + "/pid").value_or(""));
 		if(written.size() != 2) return;
@@ -47,7 +62,7 @@ namespace {
 
 	void readState(backgroundJob& job) {
 		if(job.pid == 0) readPid(job);
-		const Json ending = contentOf(job.folder + "/ended.json");
+		const Json ending = contentOf(job.folder + ENDED);
 		if(ending.size() > 0) {
 			job.end = {static_cast<int>(ending["exit"].integer()), static_cast<int>(ending["signal"].integer()),
 				ending["ended"].real()};
@@ -112,7 +127,7 @@ jobStore::lock::lock() : file(openedLock()) {
 
 std::string jobStore::folderOf(const std::string& directory, const std::string& id) {
 	const std::string name = regex::replace("~[^\\w.-]~", "_", files::nameOf(directory));
-	return jobsFolder() + "/" + name + "-" + hash::ofText(directory, "sha1").substr(0, 12) + "/" + id;
+	return jobsFolder() + "/" + name.substr(0, LONGEST_READABLE_NAME) + "-" + hash::ofText(directory, "sha1").substr(0, 12) + "/" + id;
 }
 
 std::optional<backgroundJob> jobStore::load(const std::string& folder) {
@@ -152,6 +167,18 @@ bool jobStore::forget(const backgroundJob& job) {
 	// The folder of a directory's jobs goes with the last of them, and stays while there are others.
 	files::removeFolder(files::folderOf(job.folder));
 	return true;
+}
+
+void jobStore::reserveEnding(const std::string& folder) {
+	files::write(folder + ENDING_ROOM, std::string(ENDING_BYTES, ' '));
+}
+
+bool jobStore::writeEnding(const std::string& folder, const backgroundJob::ending& ending) {
+	const std::string content = Json::object({{"exit", ending.exit}, {"signal", ending.signal},
+		{"ended", ending.at}}).plain();
+	const std::string room = folder + ENDING_ROOM;
+	if(writeOver(room, content) && files::rename(room, folder + ENDED)) return true;
+	return writeWhole(folder + ENDED, content);
 }
 
 bool jobStore::writeWhole(const std::string& file, std::string_view content) {

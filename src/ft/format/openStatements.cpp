@@ -6,12 +6,14 @@
 #include <algorithm>
 
 namespace {
+	// Where a word starts that is no part of a name such as @begin, t.case, #end or [end].
+	const std::string WORD_START = "(?<![@.$#\\w])(?<!\\[(?=\\w{1,20}\\]))";
 	// What follows a begin that starts a transaction and opens no block.
 	const std::string TRANSACTION = "(?!\\s*;|\\s+(?:tran|transaction|work|deferred|immediate|exclusive"
 		"|concurrent|isolation|read|not\\s+deferrable)\\b)";
 	// What follows an end that closes no block.
 	const std::string OTHER_END = "(?!\\s+(?:if|loop|while|repeat|for|conversation)\\b)";
-	const std::string BEGIN_WORD = "~\\bbegin\\b" + TRANSACTION + "~i";
+	const std::string BEGIN_WORD = "~" + WORD_START + "begin\\b" + TRANSACTION + "~i";
 	// One on a line of its own, as its end is then. That of an if, a loop or T-SQL's begin try is not the program's.
 	const std::string BEGIN_LINE = "~^\\s*begin\\b(?!\\s+(?:try|catch)\\b)~i";
 	const std::string CONTROL_LINE = "~^\\s*(?:if|else|while)\\b~i";
@@ -20,7 +22,7 @@ namespace {
 	const std::string UNFINISHED_CREATE = "~^\\s*(?:create|alter)\\s+" + sqlCreate::OPTIONS + "$~i";
 	const std::string PROGRAM_END = "~^\\s*end\\b(?!\\s+case\\b)" + OTHER_END + "~i";
 	// The words that open and close blocks: the first group is there for one that opens.
-	const std::string BLOCK_WORD = "~\\b(?:(begin\\b" + TRANSACTION + ")|end\\b" + OTHER_END
+	const std::string BLOCK_WORD = "~" + WORD_START + "(?:(begin\\b" + TRANSACTION + ")|end\\b" + OTHER_END
 		+ "(?:\\s+case\\b)?|(case)\\b)~i";
 	const std::string DELIMITER = "~^\\s*delimiter\\b~i";
 	// The lines at which T-SQL's clients and Oracle's send what stands above.
@@ -31,8 +33,8 @@ namespace {
 	const std::string BLOCK_STATEMENT = "~^\\s*(?:(?:begin|declare|do|if|while)\\b|(?:create|alter)\\s+"
 		+ sqlCreate::OPTIONS + "(?:procedure|proc|function|trigger|event|package)\\b)~i";
 	// The end of a header after which Oracle has declarations and other databases a statement or a text.
-	const std::string HEADER_END = "~\\b(?:is|as)\\s*$|^\\s*declare\\s*$~i";
-	const std::string HEADER_WORD = "~\\b(?:is|as)\\b~i";
+	const std::string HEADER_END = "~" + WORD_START + "(?:is|as)\\s*$|^\\s*declare\\s*$~i";
+	const std::string HEADER_WORD = "~" + WORD_START + "(?:is|as)\\b~i";
 	// A declaration: a word for one, or a name before its type.
 	const std::string DECLARATION = "(?:(?:procedure|function|cursor|type|subtype|pragma)\\b"
 		"|(?!(?:select|insert|update|delete|merge|with|set|exec|execute|return|begin|declare|if|while|for|print"
@@ -41,7 +43,7 @@ namespace {
 		"[a-z][\\w$#]*\\s+(?!(?:from|for|where|join|on|left|right|inner|order|group|and|or)\\b)[a-z])";
 	const std::string DECLARATION_LINE = "~^\\s*" + DECLARATION + "~i";
 	const std::string DECLARATION_AFTER_HEADER = "~^\\s*(?:(?:create|alter)\\s+" + sqlCreate::OPTIONS
-		+ ")?(?:procedure|proc|function|package)\\b.*?\\b(?:is|as)\\s+" + DECLARATION + "~i";
+		+ ")?(?:procedure|proc|function|package)\\b.*?" + WORD_START + "(?:is|as)\\s+" + DECLARATION + "~i";
 	// Enough for all that stands before the kind of thing a statement creates.
 	constexpr std::size_t STATEMENT_START = 500;
 	// None stands so deep. Past that many all readings of a text are alike again, and one goes on for all.

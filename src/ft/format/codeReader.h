@@ -74,6 +74,7 @@ public:
 	void readLine(std::string_view line, const Visitor& visit) {
 		if(lexis.isPerl) followPod(line);
 		const std::size_t length = line.size();
+		std::size_t codeEnd = 0;
 		for(std::size_t at = codeStart(line); at < length; at++) {
 			const std::size_t place = at;
 			const char character = line[at];
@@ -88,13 +89,15 @@ public:
 				at = readInText(line, at);
 			} else if(!rawTextEnd.empty()) {
 				at = readInRawText(line, at);
+			} else if(perlText.isOpen()) {
+				at = perlTexts::readOn(line, at, perlText);
 			} else if(urlParentheses == 0 && startsComment(line, at)) {
 				at = lastOfComment(line, at);
 			} else if(lexis.hasBlockComments && !isInPage && urlParentheses == 0 && line.substr(at, 2) == "/*"
 				&& !isInPathPattern(line, at)) {
 				isInComment = true;
 				at++;
-			} else if(character == '\\' && at + 1 < length && isQuote(line[at + 1])) {
+			} else if(character == '\\' && !lexis.isPerl && at + 1 < length && isQuote(line[at + 1])) {
 				at++;
 			} else if(character != ' ' && character != '\t') {
 				const char shown = enclosed(character);
@@ -103,25 +106,27 @@ public:
 				if(lexis.isShell) followSubstitution(character);
 				if(lexis.hasDigitSeparators) at = lastOfNumber(line, at);
 				if(lexis.rawTextAt != nullptr) at = openRawText(line, at);
-				if(lexis.isPerl) at = perlTexts::lastOfQuoted(line, at);
+				if(lexis.isPerl) at = readPerlText(line, at, perlTexts::quotedAt(line, at));
 				if(isQuote(character) && opensText(line, at)) at = openText(line, at);
 				if(character == '/') at = endOfPattern(line, at);
 				if(character == '<') openHeredoc(line, at);
 				last = shown;
+				codeEnd = place + 1;
 				visit(shown, place);
 			}
 		}
+		if(lexis.isPerl && codeEnd > 0) mayStartWithPattern = mayPrecedePattern(line.substr(0, codeEnd));
 		endLine();
 	}
 
 	// Whether the next line goes on with a text that this one left open.
 	bool isInText() const {
-		return quote != '\0' || !insertions.empty() || !heredocs.empty() || !rawTextEnd.empty();
+		return quote != '\0' || !insertions.empty() || !heredocs.empty() || !rawTextEnd.empty() || perlText.isOpen();
 	}
 
 	// Whether the next line starts inside a comment or a text. The code of a ${ in a text is outside it.
 	bool isAwayFromCode() const {
-		return isInComment || quote != '\0' || !heredocs.empty() || !rawTextEnd.empty();
+		return isInComment || quote != '\0' || !heredocs.empty() || !rawTextEnd.empty() || perlText.isOpen();
 	}
 
 	bool isInBlockComment() const { return isInComment; }
@@ -165,6 +170,8 @@ private:
 	bool isTriple = false;
 	bool isVerbatim = false;
 	bool hasEscapes = true;
+	// Whether it ends with its line even if its quote may run over several.
+	bool endsWithLine = false;
 	// Those open, the innermost last.
 	std::vector<insertion> insertions;
 	bool isInPage = false;
@@ -172,10 +179,13 @@ private:
 	char quoteAcross = '\0';
 	// The last character shown.
 	char last = '\0';
+	// Whether a / that starts the next line of Perl opens a pattern, as after an or.
+	bool mayStartWithPattern = true;
 	// Those of the here-documents still to be read, one after the other.
 	std::deque<heredocEnding> heredocs;
 	// What ends the raw text being read, '' outside one.
 	std::string rawTextEnd;
+	perlTexts::reading perlText;
 	// How many parentheses are open from that of url( on, 0 outside one.
 	std::size_t urlParentheses = 0;
 	// How many parentheses are open from the (( of a shell's numbers on, in which a << shifts; 0 outside them.
@@ -216,6 +226,7 @@ private:
 	std::size_t readInText(std::string_view line, std::size_t at);
 	std::size_t openRawText(std::string_view line, std::size_t at);
 	std::size_t readInRawText(std::string_view line, std::size_t at);
+	std::size_t readPerlText(std::string_view line, std::size_t at, const perlTexts::opened& opened);
 	static std::size_t lastOfNumber(std::string_view line, std::size_t at);
 	std::size_t lastOfComment(std::string_view line, std::size_t at) const;
 	// The / that closes the pattern opened here, or the place itself when the / divides or closes a tag.

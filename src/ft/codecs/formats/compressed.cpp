@@ -1,6 +1,8 @@
 #include "base64.h"
 #include "compression.h"
 #include "encodedText.h"
+#include "fail.h"
+#include "files.h"
 #include "textCodec.h"
 
 namespace {
@@ -8,23 +10,46 @@ namespace {
 		return compression::packed(byteStream::ofText(bytes), format)->rest();
 	}
 
-	// Compressed bytes come as text in base64 more often than not, so that is undone on the way.
-	std::optional<std::string> unpackedFrom(const std::string& bytes, const std::string& format) {
-		std::optional<std::string> content = compression::unpackedText(bytes, format, MOST_UNPACKED_BYTES);
-		if(content) return content;
-		const std::optional<std::string> decoded = base64::decoded(bytes);
-		if(!decoded || decoded->empty()) return std::nullopt;
-		return compression::unpackedText(*decoded, format, MOST_UNPACKED_BYTES);
+	// What became of compressed bytes.
+	struct unpacking {
+		std::string content;
+		bool isTooLarge = false;
+		// Why they are damaged, '' when they are not.
+		std::string problem;
+	};
+
+	unpacking unpackingOf(const std::string& bytes, const std::string& format) {
+		const std::unique_ptr<byteStream> stream = compression::unpacked(byteStream::ofText(bytes), format, "");
+		unpacking result;
+		result.content = stream->read(MOST_UNPACKED_BYTES + 1);
+		result.isTooLarge = result.content.size() > MOST_UNPACKED_BYTES;
+		if(result.isTooLarge || stream->isSound()) return result;
+		result.problem = files::lastProblem();
+		if(result.problem.empty()) result.problem = "the content is damaged";
+		return result;
 	}
 
-	// zlib marks its start with two bytes that a text may have too; the others are told by compression.
+	// Compressed bytes come as text in base64 more often than not, so that is undone on the way.
+	std::optional<std::string> unpackedFrom(const std::string& bytes, const std::string& format) {
+		unpacking result = unpackingOf(bytes, format);
+		if(!result.problem.empty()) {
+			const std::optional<std::string> decoded = base64::decoded(bytes);
+			if(decoded && !decoded->empty()) result = unpackingOf(*decoded, format);
+		}
+		if(result.isTooLarge) fail("the " + format + " content is over 256MB unpacked, more than decode reads");
+		if(!result.problem.empty()) fail("this is not valid " + format + ": " + result.problem);
+		return std::move(result.content);
+	}
+
+	// zlib marks its start with two bytes that a text may have too, so its content has to be sound, however large it is;
+	// the others are told by compression.
 	bool isIn(const std::string& bytes, const std::string& format) {
 		if(encodedText::isText(bytes)) return false;
 		if(format != "zlib") return compression::formatIn(bytes) == format;
 		constexpr int DEFLATE = 8;
 		if(bytes.size() < 2 || (bytes[0] & 15) != DEFLATE) return false;
 		const int header = static_cast<unsigned char>(bytes[0]) << 8 | static_cast<unsigned char>(bytes[1]);
-		return header % 31 == 0 && compression::unpackedText(bytes, format, MOST_UNPACKED_BYTES).has_value();
+		return header % 31 == 0 && unpackingOf(bytes, format).problem.empty();
 	}
 }
 

@@ -1,13 +1,16 @@
 #include "certificateCheck.h"
 
+#include "encoding.h"
 #include "fail.h"
 #include "files.h"
 #include "networkTarget.h"
 #include "opensslReason.h"
+#include "process.h"
 #include "shownPath.h"
 #include "wallClock.h"
 #include "wording.h"
 
+#include <algorithm>
 #include <ctime>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
@@ -37,14 +40,39 @@ namespace {
 	};
 
 	trustStore emptyStore(const std::string& label) {
-		return {std::shared_ptr<X509_STORE>(X509_STORE_new(), releaseStore()), label};
+		const std::shared_ptr<X509_STORE> certificates(X509_STORE_new(), releaseStore());
+		if(!certificates) fail("OpenSSL cannot make a store for certificates");
+		return {certificates, label, tlsHandshake::securityLevel()};
+	}
+
+	// A file or folder that the system store is read from.
+	struct storePlace {
+		std::string path;
+		// What the label calls it: its path, or "SSL_CERT_FILE=/etc/own.pem".
+		std::string name;
+		bool isFolder;
+		// By a variable, in place of the path OpenSSL was built with.
+		bool isChosen;
+	};
+
+	// An empty variable counts as none. That of the folder may name several.
+	std::vector<storePlace> placesFrom(const std::string& variable, const std::string& builtIn, bool isFolder) {
+		const std::string value = process::environmentValue(variable);
+		if(value.empty()) return {{builtIn, builtIn, isFolder, false}};
+		Strings paths = {value};
+		if(isFolder) paths = text::split(":", value);
+		std::vector<storePlace> places;
+		for(const std::string& path : paths) {
+			if(!path.empty()) places.push_back({path, variable + "=" + shownPath::onOneLine(path), isFolder, true});
+		}
+		return places;
 	}
 
 	// Adds the certificates of a file or folder. '' when that is done, else why it is not.
-	std::string addTo(const trustStore& trust, const std::string& path) {
+	std::string addTo(const trustStore& trust, const std::string& path, bool isFolder) {
 		ERR_clear_error();
 		int isAdded = 0;
-		if(files::isFolder(path)) {
+		if(isFolder) {
 			isAdded = X509_STORE_load_path(trust.certificates.get(), path.c_str());
 		} else {
 			isAdded = X509_STORE_load_file(trust.certificates.get(), path.c_str());
@@ -66,30 +94,62 @@ namespace {
 		return error == X509_V_ERR_CERT_HAS_EXPIRED || error == X509_V_ERR_CERT_NOT_YET_VALID;
 	}
 
+	// A key or a signature below the security level.
+	bool isWeakness(int error) {
+		return error == X509_V_ERR_EE_KEY_TOO_SMALL || error == X509_V_ERR_CA_KEY_TOO_SMALL
+			|| error == X509_V_ERR_CA_MD_TOO_WEAK;
+	}
+
 	long long epochOf(const ASN1_TIME* time) {
 		std::tm broken = {};
 		ASN1_TIME_to_tm(time, &broken);
 		return ::timegm(&broken);
 	}
 
-	// The DNS names and addresses of the subjectAltName extension.
-	Strings alternativeNames(const X509* certificate) {
-		Strings names;
-		const std::unique_ptr<GENERAL_NAMES, releaseNames> alternatives(
-			static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr)));
-		const int count = sk_GENERAL_NAME_num(alternatives.get());
-		for(int index = 0; index < count; index++) {
-			GENERAL_NAME* alternative = sk_GENERAL_NAME_value(alternatives.get(), index);
-			if(alternative->type != GEN_DNS && alternative->type != GEN_IPADD) continue;
-			// "DNS:ft.test", "IP Address:127.0.0.1"
-			const std::unique_ptr<BIO, releaseOutput> output(BIO_new(BIO_s_mem()));
-			GENERAL_NAME_print(output.get(), alternative);
-			char* bytes = nullptr;
-			const long size = BIO_get_mem_data(output.get(), &bytes);
-			const std::string printed(bytes, static_cast<std::size_t>(size));
-			names.push_back(text::trim(printed.substr(printed.find(':') + 1)));
+	std::string bytesOf(const ASN1_STRING* string) {
+		const auto size = static_cast<std::size_t>(ASN1_STRING_length(string));
+		return {reinterpret_cast<const char*>(ASN1_STRING_get0_data(string)), size};
+	}
+
+	// "127.0.0.1", of what OpenSSL prints as "IP Address:127.0.0.1".
+	std::string shownAddress(GENERAL_NAME* address) {
+		const std::unique_ptr<BIO, releaseOutput> output(BIO_new(BIO_s_mem()));
+		if(!output || GENERAL_NAME_print(output.get(), address) != 1) return "(an address that cannot be shown)";
+		char* bytes = nullptr;
+		const long size = BIO_get_mem_data(output.get(), &bytes);
+		const std::string printed(bytes, static_cast<std::size_t>(size));
+		return text::trim(printed.substr(printed.find(':') + 1));
+	}
+
+	// A byte that is a character by itself, or no part of any.
+	std::string escapedByte(char byte) {
+		if(byte == '\n') return "\\n";
+		if(byte == '\t') return "\\t";
+		if(byte == '\r') return "\\r";
+		if(byte >= ' ' && byte <= '~') return std::string(1, byte);
+		return text::format("\\x%02x", static_cast<unsigned>(static_cast<unsigned char>(byte)));
+	}
+
+	// The text with an escape for each control character, line separator and byte outside UTF-8.
+	std::string escaped(const std::string& bytes) {
+		std::string written;
+		std::size_t at = 0;
+		while(at < bytes.size()) {
+			const std::size_t length = encoding::characterLength(bytes, at);
+			if(length < 2) {
+				written += escapedByte(bytes[at]);
+				at++;
+				continue;
+			}
+			const char32_t code = encoding::codePointAt(bytes, at);
+			if(code < 0xA0 || code == 0x2028 || code == 0x2029) {
+				written += text::format("\\u%04x", static_cast<unsigned>(code));
+			} else {
+				written += bytes.substr(at, length);
+			}
+			at += length;
 		}
-		return names;
+		return written;
 	}
 
 	std::string span(long long seconds) {
@@ -97,26 +157,47 @@ namespace {
 		return quantity::of(seconds / DAY, "day", "days");
 	}
 
-	bool isSameAddress(const std::string& first, const std::string& second) {
-		return networkTarget::isAddress(first)
-			&& networkTarget::addressBytes(first) == networkTarget::addressBytes(second);
+	// A wildcard with one label after it, *.com, covers nothing, as OpenSSL has it.
+	bool coversHost(const std::string& name, const std::string& host) {
+		const std::string lowered = text::lower(name);
+		if(lowered == host) return true;
+		const std::size_t dot = host.find('.');
+		if(dot == text::npos) return false;
+		const std::string parent = host.substr(dot + 1);
+		return text::contains(parent, ".") && lowered == "*." + parent;
 	}
 }
 
 trustStore trustStore::system() {
 	trustStore trust = emptyStore("the system CA store");
-	for(const std::string path : {X509_get_default_cert_file(), X509_get_default_cert_dir()}) {
-		if(!files::exists(path)) continue;
-		const std::string trouble = addTo(trust, path);
-		if(!trouble.empty()) trust.label += " (which lacks " + path + ": " + trouble + ")";
+	std::vector<storePlace> places = placesFrom(X509_get_default_cert_file_env(), X509_get_default_cert_file(), false);
+	for(const storePlace& folder : placesFrom(X509_get_default_cert_dir_env(), X509_get_default_cert_dir(), true)) {
+		places.push_back(folder);
 	}
+	Strings missing;
+	Strings notes;
+	for(const storePlace& place : places) {
+		if(!files::exists(place.path)) {
+			missing.push_back("no " + place.name);
+			if(place.isChosen) notes.push_back("which lacks " + place.name + ": it does not exist");
+			continue;
+		}
+		const std::string trouble = addTo(trust, place.path, place.isFolder);
+		if(!trouble.empty()) {
+			notes.push_back("which lacks " + place.name + ": " + trouble);
+		} else if(place.isChosen) {
+			notes.push_back(place.name);
+		}
+	}
+	if(missing.size() == places.size()) notes = {"missing here: there is " + text::join(" and ", missing)};
+	if(!notes.empty()) trust.label += " (" + text::join("; ", notes) + ")";
 	return trust;
 }
 
 trustStore trustStore::file(const std::string& path) {
 	if(!files::isFile(path)) fail("CA file " + path + " does not exist");
 	trustStore trust = emptyStore(shownPath::of(path));
-	const std::string trouble = addTo(trust, path);
+	const std::string trouble = addTo(trust, path, false);
 	if(!trouble.empty()) fail("cannot read certificates from " + trust.label + ": " + trouble);
 	return trust;
 }
@@ -124,17 +205,43 @@ trustStore trustStore::file(const std::string& path) {
 certificateCheck::certificateCheck(const std::vector<certificatePointer>& chain, const std::string& requestedName,
 	const trustStore& trust)
 	: requested(networkTarget::withoutFinalDot(text::lower(requestedName))), label(trust.label),
-		verification(verify(chain, trust)), now(wallClock::now()) {
+		verification(verify(chain, trust, 0)), now(wallClock::now()) {
+	// OpenSSL tells the first error alone, and a short key would hide who issued the certificate.
+	if(trust.securityLevel > 0) strength = verify(chain, trust, trust.securityLevel);
 	for(const certificatePointer& certificate : chain) {
 		chainSubjects.push_back(partsOf(X509_get_subject_name(certificate.get())));
-		chainIssuers.push_back(partsOf(X509_get_issuer_name(certificate.get())));
 	}
 	const X509* own = chain[0].get();
+	ownIssuer = partsOf(X509_get_issuer_name(own));
 	validFromTime = epochOf(X509_get0_notBefore(own));
 	validToTime = epochOf(X509_get0_notAfter(own));
-	coveredNames = alternativeNames(own);
+	addAlternativeNames(own);
 	const std::string common = commonName(chainSubjects[0]);
-	if(coveredNames.empty() && !common.empty()) coveredNames.push_back(common);
+	if(!covered.empty() || common.empty()) return;
+	coveredNames.push_back(escaped(common));
+	const std::string address = networkTarget::addressBytes(common);
+	if(address.empty()) {
+		covered.push_back({common, false});
+	} else {
+		covered.push_back({address, true});
+	}
+}
+
+// The DNS names and addresses of the subjectAltName extension.
+void certificateCheck::addAlternativeNames(const X509* certificate) {
+	const std::unique_ptr<GENERAL_NAMES, releaseNames> alternatives(
+		static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr)));
+	const int count = sk_GENERAL_NAME_num(alternatives.get());
+	for(int index = 0; index < count; index++) {
+		GENERAL_NAME* alternative = sk_GENERAL_NAME_value(alternatives.get(), index);
+		if(alternative->type == GEN_DNS) {
+			covered.push_back({bytesOf(alternative->d.dNSName), false});
+			coveredNames.push_back(escaped(covered.back().bytes));
+		} else if(alternative->type == GEN_IPADD) {
+			covered.push_back({bytesOf(alternative->d.iPAddress), true});
+			coveredNames.push_back(shownAddress(alternative));
+		}
+	}
 }
 
 std::string certificateCheck::subject() const {
@@ -142,12 +249,12 @@ std::string certificateCheck::subject() const {
 }
 
 std::string certificateCheck::issuer() const {
-	return shown(chainIssuers[0]);
+	return shown(ownIssuer);
 }
 
 std::string certificateCheck::holder() const {
 	const std::string common = commonName(chainSubjects[0]);
-	if(!common.empty()) return common;
+	if(!common.empty()) return escaped(common);
 	if(coveredNames.empty()) return "(no name)";
 	return coveredNames[0];
 }
@@ -174,11 +281,12 @@ std::string certificateCheck::date(long long time) {
 }
 
 std::string certificateCheck::matchingName() const {
-	const std::string parent = requested.substr(std::min(requested.find('.'), requested.size() - 1) + 1);
-	for(const std::string& name : coveredNames) {
-		const std::string lowered = text::lower(name);
-		if(lowered == requested || isSameAddress(lowered, requested)) return name;
-		if(!parent.empty() && lowered == "*." + parent) return name;
+	const std::string address = networkTarget::addressBytes(requested);
+	for(std::size_t index = 0; index < covered.size(); index++) {
+		const auto& [bytes, isAddress] = covered[index];
+		if(isAddress == address.empty()) continue;
+		if(isAddress && bytes == address) return coveredNames[index];
+		if(!isAddress && coversHost(bytes, requested)) return coveredNames[index];
 	}
 	return "";
 }
@@ -192,37 +300,49 @@ orderedMap<std::string, std::string> certificateCheck::problems() const {
 	}
 	const auto [kind, words] = chainProblem();
 	if(!kind.empty()) problems[kind] = words;
+	if(isWeakness(strength.error)) problems["weak-certificate"] = wordsFor(strength);
 	return problems;
 }
 
 std::pair<std::string, std::string> certificateCheck::chainProblem() const {
-	const auto& [error, depth, holder] = verification;
-	if(error == X509_V_OK || (depth == 0 && isDateError(error))) return {};
+	const int error = verification.error;
+	if(error == X509_V_OK || (verification.depth == 0 && isDateError(error))) return {};
 	if(error == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT) return {"self-signed", "self-signed"};
-	// The root the chain claims to lead to.
 	if(lacksIssuer(error)) {
-		return {"unknown-issuer", "unknown issuer: " + shortName(chainIssuers.back()) + " is not in " + label};
+		return {"unknown-issuer", "unknown issuer: " + verification.issuer + " is not in " + label};
 	}
-	std::string words = X509_verify_cert_error_string(error);
-	if(depth > 0) words = holder + " in its chain: " + words;
-	return {"invalid-chain", words};
+	return {"invalid-chain", wordsFor(verification)};
+}
+
+std::string certificateCheck::wordsFor(const chainVerification& failed) {
+	const std::string words = X509_verify_cert_error_string(failed.error);
+	if(failed.depth == 0) return words;
+	return failed.holder + " in its chain: " + words;
 }
 
 // The intermediates the server sent go to OpenSSL as untrusted helpers, the way a client uses them.
 certificateCheck::chainVerification certificateCheck::verify(const std::vector<certificatePointer>& chain,
-	const trustStore& trust) {
-	const std::unique_ptr<STACK_OF(X509), releaseStack> sent(sk_X509_new_null());
-	for(const certificatePointer& certificate : chain) sk_X509_push(sent.get(), certificate.get());
-	const std::unique_ptr<X509_STORE_CTX, releaseStoreContext> context(X509_STORE_CTX_new());
-	X509_STORE_CTX_init(context.get(), trust.certificates.get(), chain[0].get(), sent.get());
-	X509_STORE_CTX_set_purpose(context.get(), X509_PURPOSE_SSL_SERVER);
-	if(X509_verify_cert(context.get()) == 1) return {};
+	const trustStore& trust, int securityLevel) {
 	chainVerification failed;
+	failed.error = X509_V_ERR_OUT_OF_MEM;
+	const std::unique_ptr<STACK_OF(X509), releaseStack> sent(sk_X509_new_null());
+	if(!sent) return failed;
+	for(const certificatePointer& certificate : chain) {
+		if(sk_X509_push(sent.get(), certificate.get()) == 0) return failed;
+	}
+	const std::unique_ptr<X509_STORE_CTX, releaseStoreContext> context(X509_STORE_CTX_new());
+	if(!context) return failed;
+	if(X509_STORE_CTX_init(context.get(), trust.certificates.get(), chain[0].get(), sent.get()) != 1) return failed;
+	if(X509_STORE_CTX_set_purpose(context.get(), X509_PURPOSE_SSL_SERVER) != 1) return failed;
+	X509_VERIFY_PARAM_set_auth_level(X509_STORE_CTX_get0_param(context.get()), securityLevel);
+	if(X509_verify_cert(context.get()) == 1) return {};
 	failed.error = X509_STORE_CTX_get_error(context.get());
 	failed.depth = X509_STORE_CTX_get_error_depth(context.get());
 	if(failed.error == X509_V_OK) failed.error = X509_V_ERR_UNSPECIFIED;
 	const X509* concerned = X509_STORE_CTX_get_current_cert(context.get());
-	if(concerned != nullptr) failed.holder = shortName(partsOf(X509_get_subject_name(concerned)));
+	if(concerned == nullptr) return failed;
+	failed.holder = shortName(partsOf(X509_get_subject_name(concerned)));
+	failed.issuer = shortName(partsOf(X509_get_issuer_name(concerned)));
 	return failed;
 }
 
@@ -255,7 +375,7 @@ certificateCheck::distinguishedName certificateCheck::partsOf(const X509_NAME* n
 
 std::string certificateCheck::shown(const distinguishedName& name) {
 	Strings pairs;
-	for(const auto& [attribute, values] : name) pairs.push_back(attribute + "=" + text::join("+", values));
+	for(const auto& [attribute, values] : name) pairs.push_back(attribute + "=" + escaped(text::join("+", values)));
 	return text::join(", ", pairs);
 }
 
@@ -267,6 +387,6 @@ std::string certificateCheck::commonName(const distinguishedName& name) {
 
 std::string certificateCheck::shortName(const distinguishedName& name) {
 	const std::string common = commonName(name);
-	if(!common.empty()) return common;
+	if(!common.empty()) return escaped(common);
 	return shown(name);
 }

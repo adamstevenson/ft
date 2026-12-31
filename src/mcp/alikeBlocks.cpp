@@ -78,6 +78,8 @@ namespace {
 		row read;
 		read.line = line;
 		read.number = text::toInteger(line);
+		// 0001-service.yaml:3: begins with a file's name, whose zeros the number would lose.
+		if(std::to_string(read.number) != line.substr(0, digits)) return std::nullopt;
 		read.mark = line[digits];
 		const std::size_t size = line.size();
 		std::size_t position = digits + 1;

@@ -47,6 +47,7 @@ lineNumber::reading lineNumber::in(std::string_view line) const {
 		if(regex::lastFailed()) return {outcome::UNCHECKED, {}, {}};
 		return {};
 	}
+	written = text::trimmed(written);
 	const writtenNumber::reading number = writtenNumber::of(written);
 	if(!number.isNumber()) return {outcome::NOT_A_NUMBER, written, number};
 	reading found = {outcome::NUMBER, written, number};

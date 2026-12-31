@@ -122,6 +122,20 @@ namespace {
 #endif
 	}
 
+	// A process that is killed with its parent would leave the programs and the folder behind, so it is asked to end
+	// instead. Where SIGTERM is ignored it stays as it was, or this process would outlive its parent.
+	void endInOrderWithParent() {
+#ifdef __linux__
+		int atItsEnd = 0;
+		if(::prctl(PR_GET_PDEATHSIG, &atItsEnd) != 0 || atItsEnd == 0) return;
+		struct sigaction current = {};
+		if(::sigaction(SIGTERM, nullptr, &current) != 0 || current.sa_handler != handOn) return;
+		if(::prctl(PR_SET_PDEATHSIG, SIGTERM) == 0) return;
+		files::setSystemProblem();
+		fail("the sandbox cannot be ended with the process that started it: " + files::lastProblem());
+#endif
+	}
+
 	// The copy has the signals back as they were, and one that came before that is not lost.
 	void takeSignalsBack() {
 		endingSignals::release();
@@ -209,6 +223,7 @@ int sandbox::supervise(const std::function<int(const std::string& temporaryFolde
 	// Before the folder is made, or a signal in between would leave it behind.
 	std::signal(SIGALRM, killSupervised);
 	endingSignals::catchWith(handOn);
+	endInOrderWithParent();
 	const privateFolder temporary;
 	const pid_t supervisor = ::getpid();
 	const pid_t copy = process::start({STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}, [&]() {

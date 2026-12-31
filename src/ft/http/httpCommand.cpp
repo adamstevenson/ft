@@ -36,6 +36,8 @@ namespace {
 	const std::string SCHEME = "~^[a-z][a-z0-9+.-]*://~i";
 	const std::string HEADER = "~^[^\\s:]+:~";
 	const std::string HEADER_WITHOUT_HOST = "~^host:$~i";
+	// What ends the host in a url, or stands before it.
+	const std::string NOT_IN_HOST = "~[/?#@\\s]~";
 	constexpr mode_t NEW_FILE_MODE = 0666;
 
 	// What one of several urls got: an answer, or the sentence that says why there is none.
@@ -100,7 +102,9 @@ namespace {
 	std::string hostOf(const flagValues& flags) {
 		if(!flags.has("--host")) return "";
 		const std::string host = text::trim(flags.text("--host"));
-		if(!urlParts::of("http://" + host)) fail("host '" + host + "' is not a host name");
+		if(regex::matches(NOT_IN_HOST, host) || !urlParts::of("http://" + host)) {
+			fail("host '" + host + "' is not a host name");
+		}
 		return host;
 	}
 
@@ -143,8 +147,11 @@ namespace {
 
 	// The same path under the compare base, sent without host, which belongs to the url's address.
 	httpRequest comparedRequest(httpRequest request, const flagValues& flags) {
-		const std::string base = text::trimRight(text::trim(flags.text("--compare")), "/");
+		const std::string base = text::trimRight(urlText::withScheme(text::trim(flags.text("--compare"))), "/");
 		requireWebUrl(base);
+		if(base.find_first_of("?#") != text::npos) {
+			fail("compare puts the path of the url after its base, and '" + base + "' has a ? or #; give it without");
+		}
 		if(!text::isOneOf(request.method, READ_METHODS)) {
 			fail("compare sends the request twice, once to each base, so it takes GET, HEAD or OPTIONS, not "
 				+ request.method);

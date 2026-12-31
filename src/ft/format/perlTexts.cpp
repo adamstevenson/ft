@@ -4,10 +4,13 @@
 #include "text.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace {
-	// A longer text on one line is read as code, so that a line full of openings is not searched to its end for each.
-	constexpr std::size_t LONGEST_TEXT = 2000;
+	using perlTexts::reading;
+
+	// None stands so deep. Past that many all readings of a text are alike again, and one goes on for all.
+	constexpr std::size_t MOST_NESTED = 15;
 	constexpr std::string_view OPENING_BRACKETS = "([{<";
 	constexpr std::string_view CLOSING_BRACKETS = ")]}>";
 	// What follows a word such as y that names something: a key, an argument, a constant.
@@ -20,25 +23,24 @@ namespace {
 	// Enough for what these two look for.
 	constexpr std::size_t LOOKED_BACK = 12;
 
-	// The place of what closes the text that a delimiter opens, text::npos for none.
-	std::size_t closingOf(std::string_view line, std::size_t at) {
-		const char opening = line[at];
-		char closing = opening;
+	reading openedBy(char opening) {
 		const std::size_t bracket = OPENING_BRACKETS.find(opening);
-		if(bracket != text::npos) closing = CLOSING_BRACKETS[bracket];
-		std::size_t open = 0;
-		const std::size_t end = std::min(line.size(), at + LONGEST_TEXT);
-		for(std::size_t place = at + 1; place < end; place++) {
-			if(line[place] == '\\') {
-				place++;
-			} else if(line[place] == closing) {
-				if(open == 0) return place;
-				open--;
-			} else if(line[place] == opening) {
-				open++;
-			}
+		if(bracket == text::npos) return {opening, opening};
+		return {opening, CLOSING_BRACKETS[bracket]};
+	}
+
+	// Past the mark that closes a part. A mark that is no bracket ends the first part and opens the second.
+	void closePart(reading& text) {
+		const bool hasSecond = std::exchange(text.hasSecond, false);
+		if(!hasSecond) {
+			text = {};
+		} else if(text.opening != text.closing) {
+			text = {.hasSecond = true};
 		}
-		return text::npos;
+	}
+
+	bool startsComment(std::string_view line, std::size_t at) {
+		return line[at] == '#' && (at == 0 || line[at - 1] == ' ' || line[at - 1] == '\t');
 	}
 
 	std::size_t pastSpaces(std::string_view line, std::size_t at) {
@@ -54,45 +56,61 @@ namespace {
 		return line.substr(at, past - at);
 	}
 
+	// Whether the mark after the word is the first comma of a text such as s,/,-,g with all of them on the line.
+	bool isCommaOfText(std::string_view line, std::size_t comma, bool hasTwoParts) {
+		if(line[comma] != ',') return false;
+		std::size_t closing = line.find(',', comma + 1);
+		if(hasTwoParts && closing != text::npos) closing = line.find(',', closing + 1);
+		return closing != text::npos;
+	}
+
 	// The delimiter after the word of a text, text::npos when the word stands for something else.
-	std::size_t delimiterAfter(std::string_view line, std::size_t at, std::size_t wordEnd) {
+	std::size_t delimiterAfter(std::string_view line, std::size_t at, std::size_t wordEnd, bool hasTwoParts) {
 		const std::size_t start = at - std::min(at, LOOKED_BACK);
 		const std::string_view before = line.substr(start, at - start);
 		if(regex::matches(BEFORE_NAME, before)) return text::npos;
 		const std::size_t delimiter = pastSpaces(line, wordEnd);
 		if(delimiter >= line.size() || text::isWordByte(line[delimiter])) return text::npos;
 		if(delimiter > wordEnd && AFTER_SPACES.find(line[delimiter]) == text::npos) return text::npos;
-		if(AFTER_NAME.find(line[delimiter]) != text::npos && !regex::matches(BINDING, before)) return text::npos;
+		if(AFTER_NAME.find(line[delimiter]) == text::npos || regex::matches(BINDING, before)) return delimiter;
+		if(!isCommaOfText(line, delimiter, hasTwoParts)) return text::npos;
 		return delimiter;
 	}
-
-	// The end of the second part of s/.../.../, whose first ends at a place. One in brackets may go on below the line:
-	// then the first part ends the text.
-	std::size_t closingOfSecond(std::string_view line, std::size_t firstEnd) {
-		if(CLOSING_BRACKETS.find(line[firstEnd]) == text::npos) return closingOf(line, firstEnd);
-		const std::size_t opening = pastSpaces(line, firstEnd + 1);
-		if(opening >= line.size()) return firstEnd;
-		const std::size_t closing = closingOf(line, opening);
-		if(closing == text::npos) return firstEnd;
-		return closing;
-	}
 }
 
-std::size_t perlTexts::lastOfPattern(std::string_view line, std::size_t at) {
-	const std::size_t closing = closingOf(line, at);
-	if(closing == text::npos) return at;
-	return closing;
+perlTexts::opened perlTexts::patternAt(std::size_t at) {
+	return {openedBy('/'), at + 1};
 }
 
-std::size_t perlTexts::lastOfQuoted(std::string_view line, std::size_t at) {
-	if(!text::contains("qmsty", line.substr(at, 1))) return at;
+perlTexts::opened perlTexts::quotedAt(std::string_view line, std::size_t at) {
+	if(!text::contains("qmsty", line.substr(at, 1))) return {};
 	const std::string_view word = wordAt(line, at);
 	const bool hasTwoParts = word == "s" || word == "tr" || word == "y";
-	if(!hasTwoParts && !text::isOneOf(word, {"q", "qq", "qw", "qr", "m"})) return at;
-	const std::size_t delimiter = delimiterAfter(line, at, at + word.size());
-	if(delimiter == text::npos) return at;
-	std::size_t last = closingOf(line, delimiter);
-	if(last != text::npos && hasTwoParts) last = closingOfSecond(line, last);
-	if(last == text::npos) return at;
-	return last;
+	if(!hasTwoParts && !text::isOneOf(word, {"q", "qq", "qw", "qr", "m"})) return {};
+	const std::size_t delimiter = delimiterAfter(line, at, at + word.size(), hasTwoParts);
+	if(delimiter == text::npos) return {};
+	reading text = openedBy(line[delimiter]);
+	text.hasSecond = hasTwoParts;
+	return {text, delimiter + 1};
+}
+
+std::size_t perlTexts::readOn(std::string_view line, std::size_t at, reading& text) {
+	const std::size_t length = line.size();
+	for(std::size_t place = at; place < length; place++) {
+		const char character = line[place];
+		if(text.closing == '\0') {
+			if(startsComment(line, place)) return length;
+			if(character != ' ' && character != '\t') text = openedBy(character);
+		} else if(character == '\\') {
+			place++;
+		} else if(character == text.closing && text.nested > 0) {
+			text.nested--;
+		} else if(character == text.closing) {
+			closePart(text);
+			if(!text.isOpen()) return place;
+		} else if(character == text.opening && text.nested < MOST_NESTED) {
+			text.nested++;
+		}
+	}
+	return length;
 }

@@ -22,6 +22,9 @@ namespace {
 	const std::string CASE_LABEL = "~(?:^|[;{}])\\s*(?:case\\s+[\\w$.]+|default)$~";
 	// None stands so deep. Past that many all readings of a text are alike again, and one goes on for all.
 	constexpr std::size_t MOST_PARENTHESES = 15;
+	// How far the end of a text is looked for in Perl's documentation, so that a line full of openings is not searched
+	// to its end for each.
+	constexpr std::size_t LONGEST_IN_POD = 2000;
 	// Enough for a scheme or a label.
 	constexpr std::size_t LABEL_LOOK = 80;
 
@@ -36,8 +39,10 @@ bool codeReader::isAlike(const codeReader& other) const {
 	const bool isTextAlike = quote == '\0'
 		|| (isTriple == other.isTriple && isVerbatim == other.isVerbatim && hasEscapes == other.hasEscapes);
 	return quote == other.quote && isTextAlike && isInComment == other.isInComment && isInPod == other.isInPod
-		&& isInPage == other.isInPage && last == other.last && insertions == other.insertions
-		&& heredocs == other.heredocs && rawTextEnd == other.rawTextEnd && numberParentheses == other.numberParentheses
+		&& isInPage == other.isInPage && last == other.last && mayStartWithPattern == other.mayStartWithPattern
+		&& insertions == other.insertions
+		&& heredocs == other.heredocs && rawTextEnd == other.rawTextEnd && perlText == other.perlText
+		&& numberParentheses == other.numberParentheses
 		&& substitutionParentheses == other.substitutionParentheses;
 }
 
@@ -60,6 +65,8 @@ bool codeReader::startsComment(std::string_view line, std::size_t at) const {
 		if(line.substr(at, mark.size()) != mark) continue;
 		char before = ' ';
 		if(at > 0) before = line[at - 1];
+		// In Perl only the # of $#list is code.
+		if(lexis.isPerl) return before != '$';
 		// $#, ${name#prefix} and PHP's #[attribute] are code.
 		if(mark == "#") return (before == ' ' || before == '\t' || before == ';') && line.substr(at + 1, 1) != "[";
 		return mark != "//" || !isInAddress(line, at);
@@ -83,6 +90,8 @@ bool codeReader::isInPathPattern(std::string_view line, std::size_t at) {
 }
 
 bool codeReader::opensText(std::string_view line, std::size_t at) const {
+	// Perl's $', $" and $` are variables.
+	if(lexis.isPerl && at > 0 && line[at - 1] == '$') return false;
 	return !isLifetime(line, at) && !isInTagText(line, at);
 }
 
@@ -189,6 +198,8 @@ std::size_t codeReader::openText(std::string_view line, std::size_t at) {
 	// The shell's $'...' has escapes though its '...' has none.
 	const bool isRaw = before != '$' && lexis.rawQuotes.find(quote) != std::string::npos;
 	hasEscapes = !isRaw && !isVerbatim && !(isTriple && lexis.hasRawTriples) && !isEscapeClause(line, at);
+	// In the words of Perl's documentation a quote may stand alone, and the ' of main'name parts names.
+	endsWithLine = lexis.isPerl && (isInPod || (quote == '\'' && text::isWordByte(before)));
 	if(isTriple) return at + 2;
 	return at;
 }
@@ -239,6 +250,17 @@ std::size_t codeReader::readInRawText(std::string_view line, std::size_t at) {
 	return at;
 }
 
+// In the documentation a word such as s may stand before a bracket, and one that does not close soon opens no text.
+std::size_t codeReader::readPerlText(std::string_view line, std::size_t at, const perlTexts::opened& opened) {
+	if(!opened.text.isOpen()) return at;
+	perlText = opened.text;
+	if(!isInPod) return perlTexts::readOn(line, opened.start, perlText);
+	const std::size_t last = perlTexts::readOn(line.substr(0, opened.start + LONGEST_IN_POD), opened.start, perlText);
+	if(!perlText.isOpen()) return last;
+	perlText = {};
+	return at;
+}
+
 // ?> ends PHP in a comment too, and <? starts it in one of the page's.
 std::size_t codeReader::lastOfComment(std::string_view line, std::size_t at) const {
 	if(!lexis.isInPages) return line.size();
@@ -250,7 +272,7 @@ std::size_t codeReader::lastOfComment(std::string_view line, std::size_t at) con
 std::size_t codeReader::endOfPattern(std::string_view line, std::size_t at) {
 	if(!lexis.isJavascript && !lexis.isPerl) return at;
 	if(!mayPrecedePattern(line.substr(0, at))) return at;
-	if(lexis.isPerl) return perlTexts::lastOfPattern(line, at);
+	if(lexis.isPerl) return readPerlText(line, at, perlTexts::patternAt(at));
 	bool isInClass = false;
 	std::size_t classStart = at;
 	for(std::size_t end = at + 1; end < line.size(); end++) {
@@ -272,6 +294,7 @@ bool codeReader::mayPrecedePattern(std::string_view before) const {
 	const std::string* pattern = &BEFORE_PATTERN;
 	if(lexis.isPerl) pattern = &BEFORE_PERL_PATTERN;
 	before = before.substr(0, before.find_last_not_of(" \t") + 1);
+	if(before.empty() && lexis.isPerl) return mayStartWithPattern;
 	if(before.empty()) return last == '\0' || regex::matches(*pattern, std::string_view(&last, 1));
 	if(text::contains(")]}0123456789", before.substr(before.size() - 1))) return false;
 	return regex::matches(*pattern, lookedBack(before, before.size(), LOOKED_BACK));
@@ -295,7 +318,8 @@ char codeReader::enclosed(char character) {
 }
 
 void codeReader::endLine() {
-	const bool runsOn = isTriple || isVerbatim || lexis.longQuotes.find(quote) != std::string::npos;
+	const bool isLong = !endsWithLine && lexis.longQuotes.find(quote) != std::string::npos;
+	const bool runsOn = isTriple || isVerbatim || isLong;
 	if(isInPage || !runsOn) quote = '\0';
 	quoteAcross = '\0';
 	urlParentheses = 0;

@@ -12,9 +12,15 @@
 // the input goes is read from each tool's own parameters, so any tool with a stdin, file or file-list parameter chains
 // with no code of its own here. Text piped to a tool that takes only files is read as the list of them. A tool whose
 // spec declares a primary list (ft_http's urls, ft_reach's targets) takes piped text as that list instead, one item per
-// non-empty line after the step's own items. The reply's verdict counts what the segments did; each segment prints a
+// non-empty line after the step's own items; without a line and an item of its own the tool is not called, as ft_kill
+// would go by its pattern alone and ft_port list every port. The reply's verdict counts what the segments did; each
+// segment prints a
 // # label line naming its steps, the verdict of each step that fed another, then its last output; a step that finds
 // nothing stops its segment with its own sentence saying so.
+//
+// A result that lists no files of its own has them read out of its data, never out of what is shown or of stderr: a name
+// is looked for in the folder the program that printed it ran in, then under the reading step's base, and the lines that
+// name nothing there are counted in a note.
 //
 // Every step's notes, a feeding step's included, end the reply, so a cap is reported, never counted.
 //
@@ -30,8 +36,8 @@ public:
 
 	explicit pipeTool(toolTable tools) : tools(std::move(tools)) {}
 
-	// Every step is checked before any runs, so a refused step costs nothing. A failed segment reports in its place; the
-	// call fails only when every segment does.
+	// Every step is checked before any runs, so a refused step costs nothing. A failed segment reports in its place: what
+	// failed, then what the steps before it said, as those ran. The call fails only when every segment does.
 	ftResult run(const Json& arguments) const;
 
 	// Whether the tool is one of those. Of one that is not served there is nothing to refuse.

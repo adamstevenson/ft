@@ -12,8 +12,10 @@
 #include "ftReport.h"
 #include "ftSchema.h"
 #include "givenFiles.h"
+#include "givenPath.h"
 #include "nameGlobs.h"
 #include "pathGlob.h"
+#include "pathKind.h"
 #include "secretRules.h"
 #include "shownPath.h"
 #include "wording.h"
@@ -37,37 +39,55 @@ namespace {
 	public:
 		explicit secretScan(const Strings& allowed) : allowed(allowed) {}
 
-		// A path given has to be readable, where one met in a folder is only named when it is not.
+		// A path given by name has to be readable, where one met in a folder is only named when it is not. Reading a pipe
+		// or a device might never end.
 		void scan(const std::string& path) {
 			if(!fileTree::occupied(path)) fail(absentPaths::words({path}));
 			const std::string place = files::resolved(path).value_or(path);
 			if(files::isFolder(path)) {
 				scanFolder(path, text::trimRight(place, "/"));
-			} else if(!isAllowed(files::nameOf(path), path) && places.insert(place).second) {
-				scanFile(path);
+				return;
 			}
+			if(isAllowed(files::nameOf(path), path)) return;
+			const std::optional<struct stat> status = files::status(path);
+			if(status && !pathKind::isFile(*status)) {
+				fail(shownPath::of(path) + " is " + pathKind::phrase(*status) + ", and a file or folder is needed");
+			}
+			if(places.insert(place).second) scanFile(path);
+		}
+
+		// One that a glob matched is treated as one met in a folder: a pipe or a device is passed over.
+		void scanMatched(const std::string& path) {
+			const std::optional<struct stat> status = files::status(path);
+			if(status && !pathKind::isFile(*status) && !pathKind::isFolder(*status)) return;
+			lookInto(path, [&]() { scan(path); });
 		}
 
 		// The case misses are the files a glob given passed over by case, named after the verdict.
-		int report(const caseMisses& globCaseMisses) const {
+		int report(const caseMisses& globCaseMisses) {
 			const std::string caseSelector = pathGlob::caseSelector(globCaseMisses);
 			if(findings.empty()) return ftReport::noResult(verdict() + globCaseMisses.clause(caseSelector));
 			ftReport::verdict(verdict());
 			globCaseMisses.writeNote(caseSelector);
 			const std::size_t total = findings.size();
-			for(std::size_t index = 0; index < std::min(total, SHOWN); index++) {
+			if(total > SHOWN) std::stable_partition(findings.begin(), findings.end(), isLikely);
+			for(std::size_t index = 0; index < total; index++) {
 				const auto& [source, line, secret, file] = findings[index];
 				const std::string location = source + ":" + std::to_string(line);
 				std::string confidence = "possible";
 				if(secret.isLikely) confidence = "likely";
-				ftReport::row(text::padRight(location, 30) + " " + text::padRight(secret.kind, 20) + " " + padded(secret.shown, 24)
-					+ " " + confidence + "\n",
-					location + "\t" + secret.kind + "\t" + secret.shown + "\t" + confidence + "\n");
+				std::string shown;
+				if(index < SHOWN) {
+					shown = text::padRight(location, 30) + " " + text::padRight(secret.kind, 20) + " " + padded(secret.shown, 24)
+						+ " " + confidence + "\n";
+				}
+				ftReport::row(shown, location + "\t" + secret.kind + "\t" + secret.shown + "\t" + confidence + "\n");
 				if(!file.empty()) ftReport::file(file);
 			}
 			if(total > SHOWN) {
-				ftReport::note(quantity::of(total - SHOWN, "more finding", "more findings")
-					+ "; scan fewer paths to see all");
+				const long long likely = std::count_if(findings.begin() + SHOWN, findings.end(), isLikely);
+				ftReport::note(quantity::of(total - SHOWN, "more finding", "more findings") + " (" + std::to_string(likely)
+					+ " likely); scan fewer paths to see all");
 			}
 			return FT_OK;
 		}
@@ -88,11 +108,16 @@ namespace {
 		std::vector<locatedFinding> findings;
 		long long scanned = 0;
 		long long binary = 0;
-		long long large = 0;
+		// The files over SIZE_LIMIT, as shown.
+		Strings large;
 		// The lines PCRE gave up on, "file:line".
 		Strings unchecked;
 		// What was not read whole in the folders, each with the reason.
 		Strings unread;
+
+		static bool isLikely(const locatedFinding& found) {
+			return found.secret.isLikely;
+		}
 
 		std::string verdict() const {
 			return foundWords() + unreadWords() + ".";
@@ -100,8 +125,7 @@ namespace {
 
 		std::string foundWords() const {
 			if(findings.empty()) return "no secrets found in " + quantity::of(scanned, "file", "files");
-			const long long likely = std::count_if(findings.begin(), findings.end(),
-				[](const locatedFinding& found) { return found.secret.isLikely; });
+			const long long likely = std::count_if(findings.begin(), findings.end(), isLikely);
 			const long long possible = static_cast<long long>(findings.size()) - likely;
 			std::set<std::string> sources;
 			for(const locatedFinding& found : findings) sources.insert(found.source);
@@ -121,7 +145,9 @@ namespace {
 			std::string words;
 			Strings skipped;
 			if(binary > 0) skipped.push_back(quantity::of(binary, "binary file", "binary files") + " skipped");
-			if(large > 0) skipped.push_back(quantity::of(large, "file", "files") + " over 16MB skipped");
+			if(!large.empty()) {
+				skipped.push_back(quantity::of(large.size(), "file", "files") + " over 16MB skipped: " + briefList::of(large));
+			}
 			if(!skipped.empty()) words += " (" + text::join(", ", skipped) + ")";
 			if(!unchecked.empty()) {
 				words += "; " + quantity::of(unchecked.size(), "line is", "lines are")
@@ -174,7 +200,7 @@ namespace {
 				return;
 			}
 			if(files::size(path) > SIZE_LIMIT) {
-				large++;
+				large.push_back(shownPath::of(path));
 				return;
 			}
 			std::optional<std::string> content = files::read(path);
@@ -186,11 +212,11 @@ namespace {
 			const std::string shown = shownPath::of(path);
 			archiveKind::reader(path)->eachFile([&](const archiveEntry& entry, byteStream& content) {
 				if(isAllowed(entry.name, entry.name)) return;
+				const std::string member = shownPath::onOneLine(shown + "!" + entry.name);
 				if(entry.size > SIZE_LIMIT) {
-					large++;
+					large.push_back(member);
 					return;
 				}
-				const std::string member = shownPath::onOneLine(shown + "!" + entry.name);
 				scanContent(content.read(SIZE_LIMIT), member, files::nameOf(entry.name), "");
 			});
 		}
@@ -282,9 +308,23 @@ Json secretsCommand::spec() const {
 int secretsCommand::run(const Strings& arguments) {
 	const parsedArguments parsed = argParser::parseSpec(spec(), arguments);
 	caseMisses globCaseMisses;
-	const Strings paths = givenFiles::expandInto(parsed.positional, globCaseMisses);
+	Strings paths;
+	// The paths given by name, which fail when they cannot be read, also where a glob matches them too.
+	std::set<std::string> named;
+	for(const std::string& written : parsed.positional) {
+		const Strings found = givenFiles::expandInto({written}, globCaseMisses);
+		paths.insert(paths.end(), found.begin(), found.end());
+		const std::string path = givenPath::tidy(written);
+		if(found == Strings{path}) named.insert(path);
+	}
 	if(paths.empty()) fail(USAGE);
 	secretScan scan(nameGlobs::parse(parsed.flags.text("--allow")));
-	for(const std::string& path : paths) scan.scan(path);
+	for(const std::string& path : paths) {
+		if(named.contains(path)) {
+			scan.scan(path);
+		} else {
+			scan.scanMatched(path);
+		}
+	}
 	return scan.report(globCaseMisses);
 }

@@ -8,7 +8,6 @@
 #include "numbers.h"
 #include "openDescriptor.h"
 #include "process.h"
-#include "procTable.h"
 #include "sandbox.h"
 #include "temporaryFile.h"
 #include "toolMentions.h"
@@ -24,6 +23,7 @@ namespace {
 	// file's too. A filesystem mounted noatime never moves it, so there no file counts as read.
 	constexpr time_t UNREAD = 1;
 	const std::string CUT_LABEL = "output truncated: ";
+	const std::string ERRORS_CUT_LABEL = "stderr truncated: ";
 	// About three years, which no call waits for, and few enough for every sum made with it.
 	constexpr double LONGEST_TIMEOUT = 1e8;
 
@@ -43,11 +43,30 @@ namespace {
 		lost += static_cast<long long>(bytes.size() - fitting.size());
 	}
 
-	void keepLast(std::string& kept, long long& cut, std::string_view bytes) {
-		kept += bytes;
-		const std::size_t excess = kept.size() - std::min(kept.size(), cappedRun::OUTPUT_LIMIT);
+	std::string outputKeptLabel() {
+		return "only the first " + byteSize::label(static_cast<long long>(cappedRun::KEPT_LIMIT))
+			+ " of stdout were kept, and the ";
+	}
+
+	std::string errorsKeptLabel() {
+		return "only the last " + byteSize::label(static_cast<long long>(cappedRun::ERRORS_KEPT))
+			+ " of stderr were kept, and the ";
+	}
+
+	void dropFirst(std::string& kept, long long& lost) {
+		const std::size_t excess = kept.size() - std::min(kept.size(), cappedRun::ERRORS_KEPT);
 		kept.erase(0, excess);
-		cut += static_cast<long long>(excess);
+		lost += static_cast<long long>(excess);
+	}
+
+	// Lets twice as much gather before it drops the first bytes, as each drop moves all that is kept.
+	void keepLast(std::string& kept, long long& lost, std::string_view bytes) {
+		kept += bytes;
+		if(kept.size() > 2 * cappedRun::ERRORS_KEPT) dropFirst(kept, lost);
+	}
+
+	std::string leftWords(pid_t leftRunning) {
+		return "pid " + std::to_string(leftRunning) + " could not be stopped and still runs";
 	}
 
 	std::string bodyOf(const std::string& output, const std::string& errors) {
@@ -72,23 +91,26 @@ cappedRun::capture cappedRun::of(const program& program) {
 	givenValue::append(variables, sandbox::variables());
 	givenValue::append(variables, program.environment);
 	capture capture;
+	capture.folder = program.folder;
 	const double started = wallClock::preciseNow();
 	const process::result ran = process::run({
 		.command = program.command,
 		.folder = program.folder,
 		.environment = variables,
 		.timeout = static_cast<double>(program.timeout),
-		.stop = procTable::stopTree,
+		.stop = program.stop,
 		.inputFile = inputEnd.get(),
 		.leadsGroup = true,
 		.takeOutput = [&](std::string_view bytes) { keepFirst(capture.output, capture.outputLost, bytes); },
-		.takeErrors = [&](std::string_view bytes) { keepLast(capture.errors, capture.errorsCut, bytes); },
+		.takeErrors = [&](std::string_view bytes) { keepLast(capture.errors, capture.errorsLost, bytes); },
 	});
+	dropFirst(capture.errors, capture.errorsLost);
 	if(!ran.started) fail(problem + ": " + files::lastProblem());
 	capture.seconds = wallClock::preciseNow() - started;
 	capture.exit = ran.exit;
 	capture.signal = ran.signal;
 	capture.timedOut = ran.timedOut;
+	if(ran.stillRuns) capture.leftRunning = ran.pid;
 	capture.missedInput = program.input.empty() && wasRead(inputFile.path());
 	return capture;
 }
@@ -106,12 +128,14 @@ long long cappedRun::timeoutIn(const Json& arguments) {
 
 std::string cappedRun::statusLine(const capture& capture, long long timeout) {
 	std::string status = exitStatus::described(capture.exit);
-	if(capture.timedOut) status = killedAfter(timeout);
+	if(capture.timedOut) status = killedAfter(timeout, capture.leftRunning);
 	return status + timing(capture, timeout);
 }
 
-std::string cappedRun::killedAfter(long long timeout) {
-	return "KILLED after " + std::to_string(timeout) + " seconds";
+std::string cappedRun::killedAfter(long long timeout, pid_t leftRunning) {
+	const std::string killed = "KILLED after " + std::to_string(timeout) + " seconds";
+	if(leftRunning <= 0) return killed;
+	return killed + ", but " + leftWords(leftRunning);
 }
 
 std::string cappedRun::timing(const capture& capture, long long timeout) {
@@ -121,21 +145,30 @@ std::string cappedRun::timing(const capture& capture, long long timeout) {
 ftResult cappedRun::result(const std::string& status, const capture& capture) {
 	ftResult result;
 	result.verdict = status;
+	if(capture.leftRunning > 0 && !text::contains(status, leftWords(capture.leftRunning))) {
+		result.notes.push_back(leftWords(capture.leftRunning));
+	}
 	const std::string shown = capture.output.substr(0, utf8Text::charStart(capture.output, OUTPUT_LIMIT));
-	result.body = bodyOf(shown, capture.errors);
+	const std::size_t earlier = capture.errors.size() - std::min(capture.errors.size(), OUTPUT_LIMIT);
+	result.earlierErrors = capture.errors.substr(0, earlier);
+	result.errors = capture.errors.substr(earlier);
+	result.body = bodyOf(shown, result.errors);
 	result.data = capture.output;
-	result.errors = capture.errors;
+	result.ranIn = capture.folder;
 	result.isCut = shown.size() < capture.output.size();
 	if(result.isCut) {
-		const long long cut = static_cast<long long>(capture.output.size() - shown.size()) + capture.outputLost;
+		const std::size_t cut = capture.output.size() - shown.size();
 		result.notes.push_back(CUT_LABEL + std::to_string(cut) + " more bytes of stdout were cut; a filter on this call"
 			+ toolMentions::advice(", or a next ft_pipe step,") + " reads them too");
 	}
 	result.lostBytes = capture.outputLost;
 	if(result.lostBytes > 0) result.notes.push_back(lostWords(result.lostBytes));
-	if(capture.errorsCut > 0) {
-		result.notes.push_back("stderr truncated: " + std::to_string(capture.errorsCut) + " earlier bytes of it were cut");
+	if(earlier > 0) {
+		result.notes.push_back(ERRORS_CUT_LABEL + std::to_string(earlier)
+			+ " earlier bytes of it were cut; a filter on this call reads them too");
 	}
+	result.errorsLost = capture.errorsLost;
+	if(result.errorsLost > 0) result.notes.push_back(lostErrorsWords(result.errorsLost));
 	result.exit = capture.exit;
 	result.missedInput = capture.missedInput;
 	return result;
@@ -149,9 +182,25 @@ ftResult cappedRun::uncut(ftResult result) {
 	return result;
 }
 
+ftResult cappedRun::whole(ftResult result) {
+	result = uncut(std::move(result));
+	if(result.earlierErrors.empty()) return result;
+	result.body = bodyOf(result.data, result.earlierErrors + result.errors);
+	std::erase_if(result.notes, [](const std::string& note) { return text::startsWith(note, ERRORS_CUT_LABEL); });
+	return result;
+}
+
+bool cappedRun::isLossNote(const std::string& note) {
+	return std::ranges::any_of(Strings{CUT_LABEL, ERRORS_CUT_LABEL, outputKeptLabel(), errorsKeptLabel()},
+		[&](const std::string& label) { return text::startsWith(note, label); });
+}
+
 std::string cappedRun::lostWords(long long lostBytes) {
-	return "only the first " + byteSize::label(static_cast<long long>(KEPT_LIMIT)) + " of stdout were kept, and the "
-		+ std::to_string(lostBytes) + " bytes after them are lost";
+	return outputKeptLabel() + std::to_string(lostBytes) + " bytes after them are lost";
+}
+
+std::string cappedRun::lostErrorsWords(long long lostBytes) {
+	return errorsKeptLabel() + std::to_string(lostBytes) + " bytes before them are lost";
 }
 
 std::string cappedRun::errorsSection(const std::string& errors) {

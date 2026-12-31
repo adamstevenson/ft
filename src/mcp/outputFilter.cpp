@@ -32,6 +32,8 @@ namespace {
 	// What stands in the place of a read that failed.
 	const std::string FAILED_READ = R"re(~^(?:files|reads)\[\d+\]: ~)re";
 	constexpr std::size_t LINES_LOOKED_AT = 200;
+	// How ft's notes begin that tell of rows past a limit.
+	const std::string ROWS_LEFT_OUT = R"re(~^(?:\d+ more\b|capped at \d|stopped at limit \d)~)re";
 
 	struct sifting {
 		// The places of the lines kept.
@@ -115,9 +117,19 @@ namespace {
 		return labels;
 	}
 
+	// All that a result holds for a filter to sift: what a program wrote uncut, and no blocks folded.
+	ftResult siftedWhole(const ftResult& given) {
+		ftResult result = cappedRun::whole(given);
+		if(!result.unfoldedBody.empty()) result.body = std::move(result.unfoldedBody);
+		result.unfoldedBody.clear();
+		return result;
+	}
+
 	// The kept lines of a result of several records (a block per file), each led by its record's path. The filter
-	// drops each record's header, so without the path a kept line could only be tied to its file by its order.
-	Strings labelled(const std::vector<std::size_t>& kept, const Strings& lines) {
+	// drops each record's header, so without the path a kept line could only be tied to its file by its order. The lines
+	// of any other result stay as they are.
+	Strings labelled(const ftResult& result, const std::vector<std::size_t>& kept, const Strings& lines) {
+		if(!result.hasSeveralSources) return linesAt(lines, kept);
 		const Strings labels = recordLabels(lines);
 		Strings records = givenValue::distinct(labels);
 		std::erase(records, "");
@@ -141,13 +153,18 @@ namespace {
 		return naming;
 	}
 
-	// Takes out the paths that some line named and no kept line does.
-	void keepNamed(Strings& paths, const std::string& base, const Strings& lines, const Strings& kept) {
+	// Takes out the files and folders that some line named and no kept line does. They are sought together, so that a
+	// file is not found where a folder's longer name begins with its own.
+	void keepNamed(ftResult& result, const std::string& base, const Strings& lines, const Strings& kept) {
+		Strings paths = result.files.value_or(Strings());
+		givenValue::append(paths, result.folders);
 		if(paths.empty()) return;
 		const pathMentions mentions(paths, base);
 		const std::unordered_set<std::string> named = mentions.in(lines);
 		const std::unordered_set<std::string> stillNamed = mentions.in(kept);
-		std::erase_if(paths, [&](const std::string& path) { return named.contains(path) && !stillNamed.contains(path); });
+		const auto isDropped = [&](const std::string& path) { return named.contains(path) && !stillNamed.contains(path); };
+		if(result.files) std::erase_if(*result.files, isDropped);
+		std::erase_if(result.folders, isDropped);
 	}
 
 	// "filter kept 12 of 395 lines"
@@ -224,12 +241,18 @@ std::string outputFilter::refusal(const Json& pattern) {
 }
 
 std::string outputFilter::replyOf(const ftResult& result, const std::string& pattern, const Json& parameters) {
-	Strings lines = text::split("\n", text::trimRight(cappedRun::uncut(result).text(), "\n"));
+	ftResult whole = siftedWhole(result);
+	Strings missing;
+	for(const std::string& note : whole.notes) {
+		if(tellsOfMissing(note)) missing.push_back(ftResult::NOTE_PREFIX + note);
+	}
+	std::erase_if(whole.notes, tellsOfMissing);
+	Strings lines = text::split("\n", text::trimRight(whole.text(), "\n"));
 	ftResult shown;
 	shown.verdict = lines[0];
 	lines.erase(lines.begin());
 	const sifting sifting = sifted(lines, pattern);
-	shown.body = text::join("\n", labelled(sifting.kept, lines));
+	shown.body = text::join("\n", labelled(whole, sifting.kept, lines));
 	Strings closing = {keptWords(sifting, lines)};
 	if(sifting.kept.empty()) {
 		closing[0] += "; the first line counts the whole result, before the filter";
@@ -237,18 +260,19 @@ std::string outputFilter::replyOf(const ftResult& result, const std::string& pat
 	}
 	const std::string note = fileFilterNote(sifting, lines, parameters);
 	if(!note.empty()) closing.push_back(ftResult::NOTE_PREFIX + note);
+	givenValue::append(closing, missing);
 	const std::string ending = "\n" + text::join("\n", closing);
 	const std::size_t room = replyBudget::BYTES - std::min(replyBudget::BYTES, ending.size());
 	return replyBudget::fitted(shown, room).text() + ending;
 }
 
 ftResult outputFilter::appliedToResult(const ftResult& given, const std::string& pattern, const std::string& base) {
-	ftResult result = cappedRun::uncut(given);
+	ftResult result = siftedWhole(given);
 	// It would answer with the lines the filter drops.
 	result.within = nullptr;
 	const Strings lines = textLines::of(result.body);
 	const sifting sifting = sifted(lines, pattern);
-	Strings shown = linesAt(lines, sifting.kept);
+	Strings shown = labelled(result, sifting.kept, lines);
 	if(shown.empty()) shown = sampleOf(lines);
 	result.body = text::join("\n", shown);
 	const Strings dataLines = textLines::of(result.data);
@@ -256,13 +280,29 @@ ftResult outputFilter::appliedToResult(const ftResult& given, const std::string&
 	result.data.clear();
 	for(const std::size_t place : dataKept) result.data += dataLines[place] + "\n";
 	result.notes.push_back(keptWords(sifting, lines));
+	// A step that feeds another shows its errors beside what the filter kept, and only the end of long ones.
+	if(!result.earlierErrors.empty()) {
+		result.errors = "… " + std::to_string(result.earlierErrors.size()) + " earlier bytes of it were cut\n" + result.errors;
+		result.earlierErrors.clear();
+	}
 	// Its text holds the sample's lines, out of which a next step would read files.
 	if(sifting.kept.empty() && !result.files) result.files = Strings();
 	Strings all = lines;
 	givenValue::append(all, dataLines);
 	Strings kept = namingLines(sifting.kept, lines);
 	givenValue::append(kept, linesAt(dataLines, dataKept));
-	if(result.files) keepNamed(*result.files, base, all, kept);
-	keepNamed(result.folders, base, all, kept);
+	keepNamed(result, base, all, kept);
 	return result;
+}
+
+// A step or a file that a note is about stands before it, each ended by ": ".
+bool outputFilter::tellsOfMissing(const std::string& note) {
+	std::size_t start = 0;
+	while(true) {
+		const std::string words = note.substr(start);
+		if(regex::matches(ROWS_LEFT_OUT, words) || replyBudget::isCutNote(words) || cappedRun::isLossNote(words)) return true;
+		const std::size_t colon = words.find(": ");
+		if(colon == text::npos) return false;
+		start += colon + 2;
+	}
 }

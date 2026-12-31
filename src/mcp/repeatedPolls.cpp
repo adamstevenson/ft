@@ -1,5 +1,6 @@
 #include "callAdvisor.h"
 #include "givenValue.h"
+#include "httpClient.h"
 #include "toolMentions.h"
 #include "urlParts.h"
 #include "wallClock.h"
@@ -31,10 +32,20 @@ namespace {
 		return url;
 	}
 
+	// Whether the call is a request that changes something, so nothing may send it over and over.
+	bool isWriting(const std::string& tool, const Json& arguments) {
+		return tool == "ft_http" && text::isOneOf(text::upper(arguments["method"].text()), httpClient::WRITE_METHODS);
+	}
+
+	// Whether the request is more than its url, which is all that ft_wait sends.
+	bool hasOwnHeaders(const Json& arguments) {
+		return !givenValue::list(arguments["headers"]).empty() || !arguments["host"].text().empty();
+	}
+
 	// The ft_wait call for what the poll looks at, '' when no condition fits.
 	std::string conditionCall(const std::string& tool, const Json& arguments) {
 		const std::string url = askedUrl(arguments);
-		if(tool == "ft_http" && !url.empty()) {
+		if(tool == "ft_http" && !url.empty() && !hasOwnHeaders(arguments)) {
 			return "ft_wait http=" + Json(url).plain() + " status=200 (or the status you expect)";
 		}
 		const std::optional<long long> polled = onePort(arguments);
@@ -52,8 +63,9 @@ namespace {
 		return "";
 	}
 
-	// That call, else the ft_retry call; '' when neither tool is served.
+	// That call, else the ft_retry call; '' when neither tool is served, or the call is not one to repeat.
 	std::string waitCall(const std::string& tool, const Json& arguments) {
+		if(isWriting(tool, arguments)) return "";
 		const std::string call = toolMentions::advice(conditionCall(tool, arguments));
 		if(!call.empty()) return call;
 		return toolMentions::advice("ft_retry step={tool:\"" + mcpTool::stepName(tool)

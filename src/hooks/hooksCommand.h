@@ -37,11 +37,15 @@ private:
 	Strings namesOn() const;
 	// Says the outcome only once it is written.
 	void save(const std::string& outcome) const;
+	// The settings as a dry run leaves them, which stand behind all else it says.
+	void sayPreview() const;
 	// Names each command of the owner's that runs one of these hooks beside other work, and so stays as it is.
 	void sayShared(const Strings& names, const std::string& outcome) const;
 	// The same for those of another installation, when the call is for the hooks of one alone.
 	void sayOthers(const Strings& kept);
+	// Says what to do about a command whose program is not there.
 	void sayMissing(const hook& hook) const;
+	void sayMissing(const hook& hook, const std::string& command) const;
 	void sayNotes() const;
 	void sayRest() const;
 };

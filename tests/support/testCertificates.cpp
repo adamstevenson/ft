@@ -8,7 +8,6 @@
 #include <openssl/x509v3.h>
 
 namespace {
-	constexpr int KEY_BITS = 2048;
 	constexpr long SECONDS_PER_DAY = 86400;
 	constexpr long VERSION_3 = 2;
 
@@ -19,6 +18,19 @@ namespace {
 		if(extension == nullptr) return;
 		X509_add_ext(certificate, extension, -1);
 		X509_EXTENSION_free(extension);
+	}
+
+	void addRawDnsNames(X509* certificate, const Strings& names) {
+		GENERAL_NAMES* alternatives = sk_GENERAL_NAME_new_null();
+		for(const std::string& name : names) {
+			ASN1_IA5STRING* bytes = ASN1_IA5STRING_new();
+			ASN1_STRING_set(bytes, name.data(), static_cast<int>(name.size()));
+			GENERAL_NAME* alternative = GENERAL_NAME_new();
+			GENERAL_NAME_set0_value(alternative, GEN_DNS, bytes);
+			sk_GENERAL_NAME_push(alternatives, alternative);
+		}
+		X509_add1_ext_i2d(certificate, NID_subject_alt_name, alternatives, 0, X509V3_ADD_DEFAULT);
+		GENERAL_NAMES_free(alternatives);
 	}
 
 	void giveSerial(X509* certificate) {
@@ -37,7 +49,7 @@ namespace {
 }
 
 testCertificate::testCertificate(const request& request)
-	: own(X509_new(), X509_free), ownKey(EVP_RSA_gen(KEY_BITS), EVP_PKEY_free) {
+	: own(X509_new(), X509_free), ownKey(EVP_RSA_gen(request.keyBits), EVP_PKEY_free) {
 	X509* certificate = own.get();
 	X509_set_version(certificate, VERSION_3);
 	giveSerial(certificate);
@@ -49,7 +61,8 @@ testCertificate::testCertificate(const request& request)
 	X509_set_pubkey(certificate, ownKey.get());
 	X509_NAME* name = X509_get_subject_name(certificate);
 	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
-		reinterpret_cast<const unsigned char*>(request.commonName.c_str()), -1, -1, 0);
+		reinterpret_cast<const unsigned char*>(request.commonName.data()), static_cast<int>(request.commonName.size()),
+		-1, 0);
 	const testCertificate* signer = request.issuer;
 	if(signer == nullptr) signer = this;
 	X509_set_issuer_name(certificate, X509_get_subject_name(signer->own.get()));
@@ -57,10 +70,12 @@ testCertificate::testCertificate(const request& request)
 		addExtension(certificate, signer->own.get(), NID_basic_constraints, "critical,CA:TRUE");
 		addExtension(certificate, signer->own.get(), NID_key_usage, "keyCertSign,cRLSign");
 	}
-	if(!request.names.empty()) {
+	if(!request.rawDnsNames.empty()) {
+		addRawDnsNames(certificate, request.rawDnsNames);
+	} else if(!request.names.empty()) {
 		addExtension(certificate, signer->own.get(), NID_subject_alt_name, text::join(",", request.names));
 	}
-	X509_sign(certificate, signer->ownKey.get(), EVP_sha256());
+	X509_sign(certificate, signer->ownKey.get(), EVP_get_digestbyname(request.digest.c_str()));
 }
 
 std::string testCertificate::certificate() const {

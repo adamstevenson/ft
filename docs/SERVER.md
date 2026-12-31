@@ -32,14 +32,28 @@ is an error.
 
 ## Messages
 
-- Each message is one line of JSON-RPC. Calls run one at a time and in order, until stdin closes. A line may also hold a
-  list of messages. Each request in it gets its reply in a line of its own.
+- Each message is one line of JSON-RPC. A line may also hold a list of messages. Each request in it gets its reply in a
+  line of its own.
+- Calls run side by side, up to 64 at once, and each reply comes as soon as it is ready, under the id of its call. When
+  stdin closes, the calls given are finished and answered, then the server ends.
+- Of the calls that may run a program, such as `ft_run`, `ft_exec`, `ft_test`, `ft_git` and `ft_pipe`, only a quarter as
+  many as the machine has processors run at once, but at least 4 and at most 32. More wait for their turn, and other calls go past
+  them. Each server counts its own.
+- Writes to one path are made in the order they were sent, and a call that names a path waits for the writes to it that
+  were sent before. A write also waits for the calls sent before it that read its path, so these see the file as it was.
+- A program and a pipe may read any file: they wait for every earlier write, and a later write waits until they end. What
+  a program writes cannot be known, and no read waits for one: send a call that needs a program's result after its reply.
+- Where a path leads that an earlier, unfinished call may make a symlink, as `ft_link`, `ft_cp` and `ft_mv` can, cannot
+  be known yet: a call that names it waits for every earlier write, and one that writes it holds up the calls after it.
+- `ft_wait` holds up no write, as it may be waiting for that very one. Neither does a program that `ft_job` started, once
+  the call that started it is answered.
 - The server speaks the protocol versions 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25. It answers a client that
   asks for another one with the newest of these.
 - A number or a boolean may come as text, `"5"` or `"false"`. A text that is neither, such as `"5m"`, is refused before
   anything runs, and so is a fraction where a whole number belongs.
-- When the client takes a call back with `notifications/cancelled`, what it runs is stopped and it gets no reply.
-- A ping is answered while a call runs, once the ping has waited for a second or the call has run for one.
+- When the client takes a call back with `notifications/cancelled`, what it runs is stopped and it gets no reply. Other
+  calls run on. One that still waits for its turn never starts.
+- A ping is answered at once, whatever runs.
 - A call without `base` works in the folder the server was started in, which is the folder of the session.
 - `ft_run`, `ft_exec`, `ft_test`, `ft_wait` and `ft_rs` run as long as their `timeout` allows.
 - What a call is still running ends with the server. A process that a finished program left in the background goes on,

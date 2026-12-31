@@ -58,5 +58,10 @@ std::string embeddedMatches::words(const std::string& where, const std::string& 
 }
 
 std::string embeddedMatches::wholeWordPattern() const {
-	return "pattern=\"\\b" + literal + "\\b\"";
+	// Beside a dash \b asks for a word character, where a whole word has none.
+	std::string start = "\\b";
+	std::string end = "\\b";
+	if(literal.starts_with('-')) start = "(?<!\\w)";
+	if(literal.ends_with('-')) end = "(?!\\w)";
+	return "pattern=\"" + start + literal + end + "\"";
 }

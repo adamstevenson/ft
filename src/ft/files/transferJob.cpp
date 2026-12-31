@@ -45,7 +45,7 @@ Json transferJob::params(const std::string& toText) {
 	});
 	return Json::object({
 		{"from", Json::object({{"type", Json::list({"string", "array"})}, {"cli", "positional"}, {"path", true},
-			{"description", "A path or a list"}})},
+			{"needs", "to"}, {"description", "A path or a list"}})},
 		{"to", Json::object({{"type", "string"}, {"cli", "positional"}, {"path", true}, {"description", toText}})},
 		{"moves", Json::object({{"type", "array"}, {"cli", "positional"}, {"flag", "--pairs"}, {"path", true},
 			{"items", pair},

@@ -14,11 +14,13 @@ namespace {
 std::string stepInput::textOf(const Json& arguments) {
 	const std::string problem = refusal(arguments);
 	if(!problem.empty()) fail(problem);
-	return arguments["stdin"].text();
+	return givenValue::text(arguments, "stdin");
 }
 
 std::string stepInput::refusal(const Json& arguments) {
-	if(!givenValue::isGroup(arguments["stdin"])) return "";
+	const Json& input = arguments["stdin"];
+	if(input.isBool()) return givenValue::booleanRefusal("stdin", input);
+	if(!givenValue::isGroup(input)) return "";
 	return "stdin is text, not " + shown(arguments)
 		+ toolMentions::advice("; only an ft_pipe step reads a saved output, with from:\"name\"");
 }

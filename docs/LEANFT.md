@@ -244,4 +244,5 @@ before stays, and so does the agent you had set before. When you changed `agents
 `leanft.json` or the agent's file.
 
 The hooks name `leanft` by its whole path. If you move the program, run `leanft on` again. A command of yours that runs
-a hook of `leanft` and does other work too stays as it is, so correct the path or the check there by hand.
+a hook of `leanft` and does other work too, or gives the hook to another program to run, stays as it is, so correct the
+path or the check there by hand. An entry of `leanft` beside it is renewed all the same.

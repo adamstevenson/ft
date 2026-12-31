@@ -8,19 +8,18 @@
 #include "wording.h"
 
 namespace {
-	constexpr double LOOKUP_SECONDS = 5;
 	const std::string SPACES = "~\\s+~";
 }
 
 systemResolver::lookedUp systemResolver::lookup(const std::string& name) {
 	const double started = wallClock::preciseNow();
-	const programRun::captured run = programRun::capture({"getent", "ahosts", "--", name}, "", LOOKUP_SECONDS);
+	const programRun::captured run = programRun::capture({"getent", "ahosts", "--", name}, "", LONGEST_SECONDS);
 	orderedMap<std::string, bool> addresses;
 	for(const std::string& line : text::split("\n", run.output)) {
 		const std::string address = regex::split(SPACES, text::trim(line))[0];
 		if(!address.empty()) addresses[address] = true;
 	}
-	return {addresses.keys(), duration::millisecondsSince(started)};
+	return {addresses.keys(), duration::millisecondsSince(started), run.timedOut};
 }
 
 Strings hostsFile::addresses(const std::string& name) {

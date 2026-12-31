@@ -14,6 +14,11 @@ namespace {
 	const std::string LINK = "~<([^>]*)>\\s*((?:;(?:\"[^\"]*\"|[^,;\"])*)*)~";
 	const std::string REL = "~;\\s*rel\\s*=\\s*\"?([^\";]*)~i";
 	const std::string SPACES = "~\\s+~";
+	const Strings HTML_TYPES = {"text/html", "application/xhtml+xml"};
+	const std::string HTML_START = "~^\\s*<(?:!doctype\\s+html|html)\\b~i";
+	// A whole url, or a path or a query of the page's site; a cursor or a page number is none.
+	const std::string URL_START = "~^(?:https?://|[/?])~i";
+	constexpr std::size_t REASON_BYTES = 200;
 
 	std::string itemCount(std::size_t count) {
 		return quantity::of(count, "item", "items");
@@ -28,16 +33,22 @@ int httpPagination::read(std::size_t most) {
 	std::unordered_set<std::string> urlsRead;
 	bool hasNext = true;
 	while(hasNext && stopped.empty() && pages.size() < most) {
-		httpExchange exchange = httpClient::send(call);
+		httpExchange exchange = send(call);
 		if(!exchange.failure.empty()) {
 			if(pages.empty()) return ftReport::noResult(httpReport::failureSentence(call, exchange));
 			stopped = "page " + std::to_string(pages.size() + 1) + " got no response: " + exchange.failure;
 			break;
 		}
 		const httpReport report(call, std::move(exchange), display);
-		pages.push_back(readPage(report, pages.empty()));
 		isUnverified = isUnverified || report.wasUnverified();
+		if(urlsRead.contains(report.finalUrl())) {
+			stopped = "page " + std::to_string(pages.size()) + " links to " + call.start + ", which redirects to "
+				+ report.finalUrl() + ", which was read already";
+			break;
+		}
+		pages.push_back(readPage(report));
 		urlsRead.insert({report.url(), report.finalUrl()});
+		if(!call.start.empty()) urlsRead.insert(call.start);
 		stopped = pages.back().problem;
 		call.start = nextLink(report.joinedHeader("link"), report.finalUrl());
 		hasNext = !call.start.empty();
@@ -54,14 +65,17 @@ int httpPagination::read(std::size_t most) {
 		if(most == MAX_PAGES) more = ", which url= reads on from";
 		ftReport::note("stopped at paginate=" + std::to_string(most) + " pages; the last one links to "
 			+ call.start + more);
+	} else if(const std::string& next = pages.back().nextInBody; !next.empty() && !urlsRead.contains(next)) {
+		ftReport::note("page " + std::to_string(pages.size()) + " names " + next
+			+ " as its next page in the body, and only Link rel=next is followed; url= reads on from there");
 	}
 	return FT_OK;
 }
 
-httpPagination::page httpPagination::readPage(const httpReport& report, bool isFirst) {
-	page page = {report.finalUrl(), report.statusText(), {}, ""};
+httpPagination::page httpPagination::readPage(const httpReport& report) {
+	page page = {report.finalUrl(), report.statusText(), {}, "", ""};
 	if(report.status() >= 300) {
-		page.problem = "page answered " + page.status;
+		page.problem = "page answered " + page.status + reasonIn(report);
 		return page;
 	}
 	if(!report.cut().empty()) {
@@ -73,13 +87,43 @@ httpPagination::page httpPagination::readPage(const httpReport& report, bool isF
 		page.problem = page.url + " is not JSON (" + body.problem + ")";
 		return page;
 	}
-	if(isFirst && body.value.isObject()) member = longestArrayMember(body.value);
+	page.nextInBody = nextNamedIn(body.value, page.url);
+	if(!isMemberSettled) chooseMember(body.value);
 	if(member.empty()) {
 		page.items = body.value.items();
 	} else {
 		page.items = body.value[member].items();
 	}
+	isMemberSettled = isMemberSettled || !page.items.empty();
 	return page;
+}
+
+// A page that names no array leaves the member as it is.
+void httpPagination::chooseMember(const Json& body) {
+	if(body.isList()) {
+		member = "";
+		return;
+	}
+	const std::string longest = longestArrayMember(body);
+	if(!longest.empty()) member = longest;
+}
+
+std::string httpPagination::reasonIn(const httpReport& report) const {
+	if(report.status() < 400 || display.maxBody == 0 || text::isOneOf(report.mediaType(), HTML_TYPES)) return "";
+	const std::string body = report.readableBody().text;
+	if(!httpBodyView::isText(body) || regex::matches(HTML_START, body)) return "";
+	const std::string line = text::trim(regex::replace(SPACES, " ", body));
+	if(line.empty()) return "";
+	return ": " + utf8Text::clipped(line, REASON_BYTES);
+}
+
+std::string httpPagination::nextNamedIn(const Json& body, const std::string& pageUrl) {
+	if(!body.isObject()) return "";
+	for(const std::string name : {"next", "next_url"}) {
+		const std::string link = text::trim(body[name].textView());
+		if(regex::matches(URL_START, link)) return httpClient::linkedUrl(link, pageUrl);
+	}
+	return "";
 }
 
 std::string httpPagination::longestArrayMember(const Json& object) {

@@ -136,7 +136,7 @@ Json claudeSettings::entryOf(const hookPlace& place, const std::string& command)
 }
 
 void claudeSettings::putHook(const hookPlace& place, const std::string& command, const Strings& known) {
-	if(!sharedCommand(place.event, known).empty()) return;
+	if(plainCommand(place.event, known).empty() && !sharedCommand(place.event, known).empty()) return;
 	const Json entry = entryOf(place, command);
 	Json& entries = settings["hooks"][place.event];
 	const Json others = withoutHook(entries, known);

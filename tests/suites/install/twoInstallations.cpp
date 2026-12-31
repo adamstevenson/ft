@@ -151,6 +151,106 @@ namespace {
 		}
 	}
 
+	void aRecordWithoutAProgram(testCase& test) {
+		const toySources sources(test);
+		const std::string second = installedElsewhere(test, sources);
+		programAnswer::of({sources.bin() + "/leanft", "on"});
+		Json record = Json::parse(test.read("home/.claude/leanft.json")).value;
+		record.fields().erase("program");
+		test.write("home/.claude/leanft.json", record.plain());
+		const std::string settings = test.read(SETTINGS);
+		const programAnswer run = sources.run("uninstall.sh", {"--parts", "leanft", "--prefix", second});
+		test.check("what the first one added stays as its hooks do", run.exit == 0 && test.read(SETTINGS) == settings
+			&& test.read("home/.claude/leanft.json") == record.plain()
+			&& !test.read("home/.claude/agents/lean-ft.md").empty(), run.all());
+	}
+
+	void aColonInTheFolder(testCase& test) {
+		const toySources sources(test);
+		const std::string prefix = sources.home() + "/a:b";
+		test.same("installed", sources.run("install.sh", {"--prefix", prefix}).exit, 0);
+		sources.putRealSwitches(prefix + "/bin");
+		for(const std::string program : {"ft-hook", "leanft"}) programAnswer::of({prefix + "/bin/" + program, "on"});
+		test.check("on", holdsHook(test));
+		const programAnswer run = sources.run("uninstall.sh", {"--prefix", prefix});
+		test.check("the entries go with the programs", run.exit == 0 && !run.says("another program")
+			&& Json::parse(test.read(SETTINGS)).value == Json::object() && toySources::namesIn(prefix + "/bin").empty(),
+			run.all() + test.read(SETTINGS));
+	}
+
+	// The second folder never had ft-hook or leanft, and no build is there that could tell whose the entries are.
+	void aFolderWithoutTheSwitches(testCase& test) {
+		const toySources sources(test);
+		const std::string second = sources.home() + "/two";
+		sources.run("install.sh");
+		sources.putRealSwitches(sources.bin());
+		for(const std::string program : {"ft-hook", "leanft"}) programAnswer::of({sources.bin() + "/" + program, "on"});
+		const std::string settings = test.read(SETTINGS);
+		const auto withFtAlone = [&] {
+			sources.run("install.sh", {"--prefix", second, "--parts", "ft"});
+			for(const std::string program : {"ft-hook", "leanft"}) {
+				files::removeFile(sources.folder() + "/build/" + program);
+			}
+		};
+		withFtAlone();
+		programAnswer run = sources.run("uninstall.sh", {"--prefix", second});
+		test.check("entries of a program that is there stay and hold nothing up", run.exit == 0
+			&& run.says("entries of ft-hook") && run.says("entries of leanft") && test.read(SETTINGS) == settings
+			&& toySources::namesIn(second + "/bin").empty(), run.all());
+
+		withFtAlone();
+		Json both = Json::parse(settings).value;
+		both["hooks"]["PreToolUse"].push(
+			Json::parse(hookEntry("'" + second + "/bin/ft-hook' ftGuard")).value["hooks"]["PreToolUse"].at(0));
+		test.write(SETTINGS, both.plain());
+		run = sources.run("uninstall.sh", {"--prefix", second});
+		test.check("one that names the program that is gone does", run.exit == 1 && run.complains("/bin/ft-hook is gone")
+			&& files::exists(second + "/bin/ft"), run.all());
+	}
+
+	void aDryRunBesideTheOther(testCase& test) {
+		const toySources sources(test);
+		const std::string second = installedElsewhere(test, sources);
+		programAnswer::of({sources.bin() + "/ft-hook", "on", "ftGuard"});
+		programAnswer::of({second + "/bin/ft-hook", "on", "ftNudge"});
+		const programAnswer run = sources.run("uninstall.sh", {"--dry-run", "--parts", "hook"});
+		test.check("it tells what stays, as the real run does", run.exit == 0 && run.says("off: ftGuard")
+			&& run.says("ftNudge stays, as this command calls another program") && run.says("would change: ")
+			&& !run.says("would become"), run.all());
+	}
+
+	void programsOfAnOlderVersion(testCase& test) {
+		const toySources sources(test);
+		sources.run("install.sh");
+		const std::string settings = hookEntry("'" + sources.bin() + "/ft-hook' ftGuard");
+		test.write(SETTINGS, settings);
+		test.write(sources.bin() + "/ft-hook", "#!/bin/sh\n"
+			"echo 'ft-hook: there is no option --calling; ft-hook --help lists them' >&2\nexit 2\n", 0755);
+		files::removeFile(sources.folder() + "/build/ft-hook");
+		programAnswer run = sources.run("uninstall.sh", {"--parts", "hook"});
+		test.check("without a build it says that the program is older, and what to run", run.exit == 1
+			&& run.complains("older") && run.complains("./install.sh --parts hook")
+			&& run.complains("'" + sources.bin() + "/ft-hook off'") && test.read(SETTINGS) == settings
+			&& files::exists(sources.bin() + "/ft-hook"), run.all());
+
+		sources.putRealSwitches(sources.folder() + "/build");
+		run = sources.run("uninstall.sh", {"--parts", "hook"});
+		test.check("the one that was built takes the entries out", run.exit == 0 && !holdsHook(test)
+			&& !files::exists(sources.bin() + "/ft-hook"), run.all());
+	}
+
+	void aWrapperOfTheOwner(testCase& test) {
+		const toySources sources(test);
+		sources.run("install.sh");
+		sources.putRealSwitches(sources.bin());
+		const std::string settings = hookEntry("/my/audit.sh " + sources.bin() + "/ft-hook ftGuard");
+		test.write(SETTINGS, settings);
+		const programAnswer run = sources.run("uninstall.sh", {"--parts", "hook"});
+		test.check("a program that is handed the hook stays, and no program goes", run.exit == 1
+			&& run.complains("take it out by hand: /my/audit.sh") && test.read(SETTINGS) == settings
+			&& files::exists(sources.bin() + "/ft-hook"), run.all());
+	}
+
 	void permissionsOfAPerson(testCase& test) {
 		const toySources sources(test);
 		sources.run("install.sh");
@@ -190,6 +290,10 @@ namespace {
 
 	const testGroup GROUP("install", {{"hooks of another installation", hooksOfTheOther},
 		{"hooks of two installations", hooksOfBoth}, {"pieces of another leanft", piecesOfAnotherLeanft},
+		{"a record without a program", aRecordWithoutAProgram}, {"a colon in the folder", aColonInTheFolder},
+		{"a folder without the switches", aFolderWithoutTheSwitches},
+		{"a dry run beside another installation", aDryRunBesideTheOther},
+		{"programs of an older version", programsOfAnOlderVersion}, {"a wrapper of the owner", aWrapperOfTheOwner},
 		{"programs linked by hand", programsLinkedByHand}, {"links of another installation", linksOfTheOther},
 		{"ways to call the other program", waysToCallTheOther},
 		{"permissions that name a program", permissionsOfAPerson}, {"how to get a program back", howToGetItBack},

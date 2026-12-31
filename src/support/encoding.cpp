@@ -1,10 +1,13 @@
 #include "encoding.h"
 
+#include "process.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <iconv.h>
+#include <mutex>
 #include <strings.h>
 
 namespace {
@@ -13,6 +16,19 @@ namespace {
 	constexpr std::size_t ASCII_WORD_BYTES = sizeof(std::uint64_t);
 	constexpr std::size_t ASCII_BLOCK_BYTES = 64;
 	constexpr std::size_t LONGEST_CHARACTER = 4;
+
+	// While the C library loads or lets go of a charset, which it does under a lock that all threads share.
+	using charsetsHeld = std::lock_guard<std::recursive_mutex>;
+
+	iconv_t openConverter(const std::string& to, const std::string& from) {
+		const charsetsHeld held(process::sharedState());
+		return iconv_open(to.c_str(), from.c_str());
+	}
+
+	void closeConverter(iconv_t converter) {
+		const charsetsHeld held(process::sharedState());
+		iconv_close(converter);
+	}
 
 	unsigned char byteAt(std::string_view text, std::size_t at) {
 		return static_cast<unsigned char>(text[at]);
@@ -92,7 +108,7 @@ namespace {
 	}
 
 	void addReplacement(std::string& converted, const std::string& to) {
-		iconv_t converter = iconv_open(to.c_str(), "UTF-8");
+		iconv_t converter = openConverter(to, "UTF-8");
 		if(converter == NOT_KNOWN) return;
 		char mark[] = "?";
 		char* source = mark;
@@ -101,7 +117,7 @@ namespace {
 		char* target = buffer;
 		std::size_t targetLeft = sizeof(buffer);
 		iconv(converter, &source, &sourceLeft, &target, &targetLeft);
-		iconv_close(converter);
+		closeConverter(converter);
 		converted.append(buffer, sizeof(buffer) - targetLeft);
 	}
 
@@ -252,15 +268,15 @@ std::size_t encoding::unitBytes(const std::string& charset) {
 }
 
 bool encoding::knowsCharset(const std::string& name) {
-	iconv_t converter = iconv_open("UTF-8", name.c_str());
+	iconv_t converter = openConverter("UTF-8", name);
 	if(converter == NOT_KNOWN) return false;
-	iconv_close(converter);
+	closeConverter(converter);
 	return true;
 }
 
 std::optional<std::string> encoding::converted(std::string_view text, const std::string& to, const std::string& from,
 		std::optional<std::size_t>* firstLoss) {
-	iconv_t converter = iconv_open(to.c_str(), from.c_str());
+	iconv_t converter = openConverter(to, from);
 	if(converter == NOT_KNOWN) return std::nullopt;
 	std::string converted;
 	std::string source(text);
@@ -295,6 +311,6 @@ std::optional<std::string> encoding::converted(std::string_view text, const std:
 		if(left == 0) break;
 	}
 	addHeldBack(converter, converted);
-	iconv_close(converter);
+	closeConverter(converter);
 	return converted;
 }

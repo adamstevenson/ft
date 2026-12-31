@@ -75,12 +75,97 @@ namespace {
 		const programAnswer errors = testOf(test, "unit: 5 passed, 0 failed, 2 errors\n", 0);
 		test.check("nor when a suite of the house has errors", errors.exit == 2 && !errors.says("all 5"), errors.all());
 		for(const std::string line : {"✓ says 1 failed, 2 passed", "ok 3 - 1 failed", "PASS 2 errors",
-			"upload: 2 errors", "[warn] the login failed", "retry 1 failed, trying again",
+			"upload: 2 errors", "[warn] the login failed", "[ERROR] 2 errors", "[info] import: 2 errors", "retry 1 failed, trying again",
 			"0 failed, 3 passed in 0.12s", "import: 5 rows, 2 errors",
 			"Failures: 0, Errors: 0, Tests: 2", "5 passed, 2 xfailed in 0.1s", "FAILED to connect, trying again"}) {
 			const programAnswer run = testOf(test, jest + line + "\n", 0);
 			test.check("all passed with " + line, run.exit == 0 && text::startsWith(run.output, "all 2 passed in"),
 				run.all());
+		}
+	}
+
+	// The closing lines of runners that no format reads, first those of a run that passed.
+	struct runnerLines {
+		std::string runner;
+		std::string passing;
+		std::string failing;
+		// The line of the failing run that is quoted.
+		std::string quoted;
+	};
+
+	const std::vector<runnerLines> OTHER_RUNNERS = {
+		{"Maven", "[INFO] Results:\n[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS",
+			"[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.05 s <<< FAILURE! -- in a.CartTest\n"
+			"[ERROR] Failures:\n[ERROR]   CartTest.adds:9 expected: <3> but was: <4>\n[INFO]",
+			"[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed"},
+		{"Maven told to go on", "[WARNING] Tests run: 3, Failures: 0, Errors: 0, Skipped: 1",
+			"[WARNING] Tests run: 3, Failures: 0, Errors: 2, Skipped: 0", "[WARNING] Tests run: 3, Failures: 0, Errors: 2"},
+		{"dotnet test", "Passed!  - Failed:     0, Passed:     3, Skipped:     0, Total:     3, Duration: 5 ms - t.dll (net8.0)",
+			"Failed!  - Failed:     1, Passed:     2, Skipped:     0, Total:     3, Duration: 5 ms - t.dll (net8.0)", "Failed!  - "},
+		{"an older dotnet test", "Test Run Successful.\nTotal tests: 3\n     Passed: 3",
+			"Test Run Failed.\nTotal tests: 3\n     Passed: 2\n     Failed: 1", "Test Run Failed."},
+		{"GoogleTest", "[==========] 2 tests from 1 test suite ran. (0 ms total)\n[  PASSED  ] 2 tests.\n\n"
+			"  YOU HAVE 1 DISABLED TEST\n", "[  PASSED  ] 1 test.\n[  FAILED  ] 1 test, listed below:\n[  FAILED  ] Cart.Empties\n\n"
+			" 1 FAILED TEST\n", "[  FAILED  ] 1 test, listed below:"},
+		{"the last line of GoogleTest", "", " 2 FAILED TESTS", "2 FAILED TESTS"},
+		{"CTest", "100% tests passed, 0 tests failed out of 2\n\nTotal Test time (real) =   0.01 sec",
+			"50% tests passed, 1 tests failed out of 2\n\nThe following tests FAILED:\n\t  2 - empties (Failed)",
+			"50% tests passed, 1 tests failed out of 2"},
+		{"prove", "All tests successful.\nFiles=1, Tests=1,  1 wallclock secs ( 0.03 usr +  0.00 sys =  0.03 CPU)\nResult: PASS",
+			"Result: FAIL", "Result: FAIL"},
+		{"Swift", "\t Executed 3 tests, with 0 failures (0 unexpected) in 0.002 (0.003) seconds",
+			"\t Executed 3 tests, with 1 failure (0 unexpected) in 0.002 (0.003) seconds", "Executed 3 tests, with 1 failure"},
+		{"Swift with skipped tests", "Executed 3 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.002 seconds",
+			"Executed 3 tests, with 1 test skipped and 2 failures (0 unexpected) in 0.002 seconds", "Executed 3 tests, with 1 test"},
+		{"Deno", "ok | 3 passed | 0 failed (12ms)", "FAILED | 2 passed | 1 failed (12ms)", "FAILED | 2 passed"},
+		{"RSpec", "3 examples, 0 failures, 1 pending", "0 examples, 0 failures, 1 error occurred outside of examples",
+			"0 examples, 0 failures, 1 error occurred"},
+		{"pytest", "============ 3 passed, 1 warning in 0.12s ============",
+			"========= 1 failed, 2 passed in 61.02s (0:01:01) =========", "========= 1 failed"},
+		{"Go", "--- PASS: TestA (0.00s)\nPASS\nok  \texample.com/cart\t0.01s",
+			"--- FAIL: TestA (0.00s)\n    cart_test.go:9: got 3\nFAIL", "--- FAIL: TestA"},
+		{"Cargo", "test cart::adds ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+			"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out", "test result: FAILED"},
+		{"unittest", "Ran 1 test in 0.000s\n\nOK", "Ran 2 tests in 0.001s\n\nFAILED (failures=1)", "FAILED (failures=1)"},
+	};
+
+	void otherRunners(testCase& test) {
+		const std::string jest = "Tests:       2 passed, 2 total\n";
+		for(const runnerLines& each : OTHER_RUNNERS) {
+			const programAnswer green = testOf(test, jest + each.passing + "\n", 0);
+			test.check("all passed when " + each.runner + " says so", green.exit == 0
+				&& text::startsWith(green.output, "all 2 passed in"), green.all());
+			const programAnswer red = testOf(test, jest + each.failing + "\n", 0);
+			test.check("not when a failure of " + each.runner + " stands there", red.exit == 2
+				&& red.says("but a line tells of failures that are not counted: " + each.quoted), red.all());
+		}
+	}
+
+	void printedByTests(testCase& test) {
+		const std::string end = "Test Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\nTime:        0.4 s\n";
+		const std::string handle = "\nJest has detected the following 1 open handle potentially keeping Jest from exiting:\n\n"
+			"  ●  TCPSERVERWRAP\n\n      1 | s.listen(0)\n        |   ^\n\n      at Object.listen (a.test.js:3:86)\n\n";
+		const std::string console = "PASS ./a.test.js\n  ● Console\n\n    console.log\n      5 passed, 2 failed\n\n"
+			"      ● left open\n      at Object.log (a.test.js:2:86)\n\n    console.warn\n      2 errors\n\n";
+		const std::string verbose = "  console.error\n    1 failed\n\n      at Object.error (a.test.js:3:35)\n\n"
+			"PASS ./a.test.js\n  2 errors\n    ○ skipped later\n    when 1 failed\n      ✓ adds (37 ms)\n\n";
+		const std::string mocha = "\n  2 errors\n    ✔ adds\n    1 failed\n      ✔ empties\n\n\n  2 passing (4ms)\n";
+		const std::string vitest = "stdout | a.test.ts > adds\n5 passed, 2 failed\n\n ✓ a.test.ts (2 tests) 3ms\n\n"
+			" Test Files  1 passed (1)\n      Tests  2 passed (2)\n";
+		for(const std::string& output : {console + end, verbose + end, end + handle, mocha, vitest}) {
+			const programAnswer run = testOf(test, output, 0);
+			test.check("what a test prints is no failure: " + output, run.exit == 0
+				&& text::startsWith(run.output, "all 2 passed in"), run.all());
+		}
+		const std::string later = "FAIL ./b.test.js\n  ● cart › adds the tax\n\n    Expected: 3\n\n"
+			"Tests:       1 failed, 1 total\n";
+		addsUp(test, "a run after console blocks", console + later, "0 passed, 1 failed", {"cart › adds the tax"});
+		addsUp(test, "a run after open handles", end + handle + later, "2 passed, 1 failed", {"cart › adds the tax"});
+		for(const std::string failed : {"  1 failed\n    [chromium] › a.spec.ts:3:1 › adds\n  2 passed (3.0s)",
+			"  1 failed\n    ✓ adds\n    ✕ empties", "  cart: 3 passed, 1 failed\n    ✓ adds", "1 failed\n  ✓ adds",
+			"  2 errors\n  ✓ adds"}) {
+			const programAnswer run = testOf(test, end + failed + "\n", 0);
+			test.check("no title of passed tests: " + failed, run.exit == 2 && !run.says("all 2"), run.all());
 		}
 	}
 
@@ -138,6 +223,7 @@ namespace {
 
 	const testGroup GROUP("unit", {{"several runners in one output", severalRunners},
 		{"failures beside a runner", failuresBesideARunner}, {"failures not counted", failuresNotCounted},
+		{"other runners that passed and failed", otherRunners}, {"what the tests print", printedByTests},
 		{"a run that fails after its tests", failureAfterTheTests}, {"suites with equal counts", alikeSuites},
 		{"test files that are no program", filesThatAreNoProgram}});
 }

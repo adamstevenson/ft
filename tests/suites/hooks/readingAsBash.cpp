@@ -146,6 +146,93 @@ namespace {
 			"[[ $a == b # x\n]]; 'sed' -i s/a/b/ f"});
 	}
 
+	void optionsWithLongNames(testCase& test) {
+		allowAll(test, {
+			"find . -print0 | xargs -0 --max-procs 4 grep -l 'sed -i'",
+			"xargs --max-args 1 --delimiter , --arg-file list grep -n 'sed -i'",
+			"xargs --max-procs=4 --replace grep 'sed -i' {}",
+			"xargs --max-lines grep 'sed -i'",
+			"sudo --user deploy --group www ssh h '" + EDIT + "'",
+			"env --unset A --chdir /x git grep 'sed -i'",
+			"timeout --signal KILL --kill-after 5 10 grep 'sed -i' .",
+			"nice --adjustment 5 ssh h '" + EDIT + "'",
+			"stdbuf --output L grep 'sed -i' f",
+			"ionice -c 3 ssh h '" + EDIT + "'",
+		});
+		denyAll(test, {
+			"xargs --max-procs 4 " + EDIT,
+			"xargs --max-lines " + EDIT,
+			"xargs --max-args ssh " + EDIT,
+			"timeout --foreground 5 " + EDIT,
+			"sudo --user ssh " + EDIT,
+			"env --chdir grep " + EDIT,
+		});
+	}
+
+	void escapesInATextForAShell(testCase& test) {
+		allowAll(test, {
+			"bash -c \"cd /x && ssh h \\\"" + EDIT + "\\\"\"",
+			"bash -c \"cd /x; grep -rn \\\"sed -i\\\" .\"",
+			"sudo sh -ec \"grep \\\"sed -i\\\" \\$HOME/f\"",
+			"x=\"$(bash -c \"grep \\\"sed -i\\\" f\")\"",
+		});
+		denyAll(test, {
+			"bash -c \"cd /x && sed -i \\\"s/a/b/\\\" f\"",
+			"bash -c \"ssh h \\\"ls\\\"; " + EDIT + "\"",
+			"bash -c \"grep \\\"$x\\\"; " + EDIT + "\"",
+			"bash -c \"grep \\\"\\$(" + EDIT + ")\\\" f\"",
+			"bash -c \"ssh h \\\\\\\"; " + EDIT + "; echo \\\\\\\"\"",
+			"bash -c 'bash -c \"ssh h \\\"ls\\\"; " + EDIT + "\"'",
+			"bash -c \"python3 -c \\\"open(\\\\\\\"f\\\\\\\",\\\\\\\"w\\\\\\\")\\\"\"",
+			"bash -c \"ssh h \\\"$d\\\" '" + EDIT + "'\"",
+		});
+		denyAll(test, {"cat <<'EOF' | sudo sh -c \"cat > \\\"/etc/motd\\\"\"\nx\nEOF"}, "here-doc redirect");
+	}
+
+	void outputOfAProgramWithAHereDoc(testCase& test) {
+		const std::string text = "\nprint(1)\nEOF";
+		allowAll(test, {
+			"python3 - <<'EOF' | tee out.txt" + text,
+			"psql <<'EOF' 2>&1 | tee -a run.log" + text,
+			"cd /x && timeout 60 php -d x=1 <<'EOF' 2>&1 | grep -v x | tee run.log" + text,
+			"sudo mysql shop <<EOF | tee out.txt" + text,
+			"python3 - a.csv $x <<'EOF' | tee out.txt" + text,
+			"python3 -u <<'EOF' | tee out.txt" + text,
+			"curl -s -d @- http://h/x <<'EOF' | tee out.json" + text,
+			"cat <<'EOF' | psql | tee out.txt" + text,
+			"cat <<'EOF' | psql > out.txt" + text,
+			"python3 - <<'EOF' | cat > out.txt" + text,
+			"(python3 - <<'EOF') | tee out.txt" + text,
+			"python3 - \\\n<<'EOF' \\\n| tee out.txt" + text,
+		});
+		denyAll(test, {
+			"cat <<'EOF' | tee f" + text,
+			"cat <<'EOF' | sed s/a/b/ | tee f" + text,
+			"sed s/a/b/ <<'EOF' | tee f" + text,
+			"sort <<'EOF' | tee f" + text,
+			"(cat) <<'EOF' | tee f" + text,
+			"{ cat; } <<'EOF' | tee f" + text,
+			"{ cat <<'EOF' | tee f" + text + "\n}",
+			"$c <<'EOF' | tee f" + text,
+			"c=cat; $c - <<'EOF' | tee f" + text,
+			"bash <<'EOF' | tee f\ncat\nx\nEOF",
+			"perl -pe 1 <<'EOF' | tee f" + text,
+			"perl -I lib \"-ne\" print <<'EOF' | tee f" + text,
+			"python3 -m json.tool <<'EOF' | tee f" + text,
+			"python3 tools/copy.py <<'EOF' | tee f" + text,
+			"python3 -I tools/copy.py - <<'EOF' | tee f" + text,
+			"python3 -c 'import sys; print(sys.stdin.read())' <<'EOF' | tee f" + text,
+			"php $run <<'EOF' | tee f" + text,
+			"curl -s file:///dev/stdin <<'EOF' | tee f" + text,
+			"xargs psql -c <<'EOF' | tee f" + text,
+			"cat <<'EOF' | tee f | psql" + text,
+			"python3 - <<'A'; cat <<'EOF' | tee f\nx\nA" + text,
+			"python3 - <<'A' | cat - <(cat <<'B') | tee f\nx\nA\ny\nB\n",
+			"tee f <<'EOF'" + text,
+			"tee f <<'EOF' | python3 -" + text,
+		}, "here-doc redirect");
+	}
+
 	// The slowest took over ten seconds. With all suites running at once, one that is fast takes several times as long.
 	void deepCommands(testCase& test) {
 		constexpr double MOST_SECONDS = 5;
@@ -163,6 +250,7 @@ namespace {
 			{"variables before a program", text::repeat("a=1 ", 50000) + "git commit <<'A'\nA\n"},
 			{"patterns", "ls @" + text::repeat("(a|", 50000)},
 			{"subscripts", text::repeat("a[", 50000)},
+			{"subscripts behind a long name", "ssh h " + text::repeat("a", 50000) + text::repeat("[1]", 50000)},
 			{"conditions", text::repeat("[[ a =~ (b) ]] && ", 20000) + "ls"},
 			{"joined lines", "cat <<A\n" + text::repeat("x\\\n", 100000) + "\nA\n"},
 		};
@@ -179,5 +267,7 @@ namespace {
 		{"backslashes in backticks", backslashesInBackticks}, {"quotes in ${...}", quotesInBraces},
 		{"what is the message of a commit", messagesOfACommitAlone}, {"where a here-doc ends", endsOfHereDocs},
 		{"parts nobody read", partsNobodyRead}, {"words that open a case", wordsThatOpenACase},
-		{"names in quotes", namesInQuotes}, {"deep commands", deepCommands}});
+		{"names in quotes", namesInQuotes}, {"options with long names", optionsWithLongNames},
+		{"escapes in a text for a shell", escapesInATextForAShell},
+		{"output of a program with a here-doc", outputOfAProgramWithAHereDoc}, {"deep commands", deepCommands}});
 }

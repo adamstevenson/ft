@@ -42,7 +42,8 @@ struct backgroundJob {
 // that they are there even when the server that started the job was killed: pid (the pid and its start time) and
 // ended.json, once the program ends. A pid counts only with the start time it had, so a pid the kernel has since given
 // to another process is never taken for the job. A job found gone without an ended.json gets a file named lost once its
-// watcher has had time to write one, so it is waited for once and never again.
+// watcher has had time to write one, so it is waited for once and never again. While it runs there is also ending.room,
+// which becomes ended.json.
 //
 // A job belongs to the directory it runs in. Its folder sits under one named for that directory, so two sessions in two
 // directories can each run a job called web.
@@ -70,6 +71,11 @@ public:
 	static std::vector<backgroundJob> all();
 	// False when its folder could not be removed, the reason in files::lastProblem().
 	static bool forget(const backgroundJob& job);
+	// Makes a file of the size of an ending before the job starts, so that writeEnding() needs no more room on a disk that
+	// the job has filled. When that fails, writeEnding() makes a file then.
+	static void reserveEnding(const std::string& folder);
+	// Keeps how a job ended. False when it was not written, the reason in files::lastProblem().
+	static bool writeEnding(const std::string& folder, const backgroundJob::ending& ending);
 	// Written whole and then renamed into place, so nobody reads a half-written file. False when it was not written.
 	static bool writeWhole(const std::string& file, std::string_view content);
 };

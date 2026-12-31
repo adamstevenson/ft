@@ -15,7 +15,8 @@ public:
 	const sandbox::walls& walls() const { return asWalls; }
 	// Those that can do nothing inside, without their ft_.
 	Strings uselessTools() const;
-	// What the model has to know of it, before the other instructions.
+	// What the model has to know of it, before the other instructions. Asked for inside the sandbox, where the
+	// temporary folder is the one made for it.
 	std::string instructions() const;
 
 private:

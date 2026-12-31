@@ -42,7 +42,7 @@ namespace {
 		test.same("each ping during a call is answered", answered, PINGS);
 		test.check("the call behind them is taken back", calls.comesToEnd());
 		const double took = wallClock::preciseNow() - asked;
-		test.check("and the pings together hold that up for one second, not for one each", took < PINGS / 2.0,
+		test.check("and the pings do not hold that up", took < PINGS / 2.0,
 			std::to_string(took));
 	}
 

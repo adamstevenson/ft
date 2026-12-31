@@ -19,6 +19,10 @@ namespace {
 	// "42999,38985"
 	const std::string NUMBER_LIST = "~^\\s*\\d+(?:[\\s,]+\\d+)+\\s*$~";
 
+	// The commands that change what a path names, or make it: a text that lists several paths is no list to them, as
+	// "build log" may well be the one file meant while build and log are others.
+	const Strings CHANGING = {"rm", "mv", "cp", "mkdir", "chmod", "replace", "link", "archive"};
+
 	// A list of numbers with those that one text names, between commas or spaces, taken apart.
 	Json numbersApart(const Json& given) {
 		Json::List numbers;
@@ -83,7 +87,8 @@ namespace {
 	class commandLine {
 	public:
 		commandLine(const Json& tool, const Json& arguments)
-			: parameters(tool["params"]), arguments(arguments), verb(tool["command"].text()) {
+			: parameters(tool["params"]), arguments(arguments), verb(tool["command"].text()),
+			partsPaths(!text::isOneOf(verb, CHANGING)) {
 			requireParameters(tool["requiredOneOf"].texts());
 			for(const auto& [name, definition] : parameters.fields()) add(name, definition);
 		}
@@ -98,25 +103,35 @@ namespace {
 
 		const std::string& stdinText() const { return input; }
 
-		// "; "a,b" was read as one path: ..." for a refused call, '' when no path given names nothing and holds a comma.
-		const std::string& listHint() const { return commaHint; }
+		// "; "a,b" was read as one path: ..." for a refused call, '' when no path given names nothing and may list several.
+		const std::string& listHint() const { return severalHint; }
 
 	private:
 		const Json& parameters;
 		const Json& arguments;
 		std::string verb;
+		// Whether a text that lists several paths is taken apart.
+		bool partsPaths;
 		Strings flags;
 		Strings positionals;
 		std::string input;
-		std::string commaHint;
+		std::string severalHint;
 
 		bool isGiven(const std::string& name) const {
 			return isPresent(arguments[name], parameters[name]);
 		}
 
+		// Not given, or given as false, which leaves out a path as it does a switch.
+		bool isLeftOut(const std::string& name) const {
+			return !isGiven(name) || arguments[name] == Json(false);
+		}
+
 		void requireParameters(const Strings& oneOf) const {
 			for(const auto& [name, definition] : parameters.fields()) {
 				if(definition["required"].truthy() && !isGiven(name)) fail(name + " is required");
+				if(!definition.has("needs") || isLeftOut(name)) continue;
+				const std::string needed = definition["needs"].text();
+				if(isLeftOut(needed)) fail(needed + " is required with " + name + ", so nothing ran");
 			}
 			if(oneOf.empty()) return;
 			const bool hasOne = std::ranges::any_of(oneOf, [&](const std::string& name) { return isGiven(name); });
@@ -132,7 +147,10 @@ namespace {
 				if(value.truthy()) verb = definition["command"].text();
 				return;
 			}
-			if(definition.has("when") && !arguments[definition["when"].text()].truthy()) return;
+			if(definition.has("when") && !arguments[definition["when"].text()].truthy()) {
+				if(value.truthy()) fail(name + " works only with " + definition["when"].text() + "=true, so nothing ran");
+				return;
+			}
 			if(!isGiven(name)) return;
 			// One item beside the list it could stand in (grep's pattern beside matches) is one more line of that list.
 			if(definition.has("joins") && isGiven(definition["joins"].text())) {
@@ -153,7 +171,20 @@ namespace {
 		}
 
 		void addLines(const std::string& name) {
-			for(const std::string& line : givenValue::texts(arguments, name)) input += line + "\n";
+			const Strings lines = givenValue::texts(arguments, name);
+			if(arguments["multiline"].truthy()) refuseLineBreaks(name, lines);
+			for(const std::string& line : lines) input += line + "\n";
+		}
+
+		// A pattern that may span lines means its line break, which would end it among the lines of the input.
+		void refuseLineBreaks(const std::string& name, const Strings& lines) const {
+			for(std::size_t index = 0; index < lines.size(); index++) {
+				if(!text::contains(lines[index], "\n")) continue;
+				std::string label = name;
+				if(givenValue::isGroup(arguments[name])) label += "[" + std::to_string(index) + "]";
+				fail(label + " holds a line break, which parts two patterns; write it as an escape, or give the text alone "
+					"as pattern");
+			}
 		}
 
 		// A JSON object in place of a list of lines ({"Accept": "application/json"}, the usual way to write request
@@ -190,8 +221,13 @@ namespace {
 			givenValue::append(flags, {flag, word});
 		}
 
+		// Any other positional that is left out moves the ones after it to its place.
+		static bool mayBeFalse(const Json& definition) {
+			return definition.has("flag") || (definition["path"].truthy() && !definition["required"].truthy());
+		}
+
 		void addPositional(const std::string& name, const Json& definition, const Json& given) {
-			if(given == Json(false)) return;
+			if(given == Json(false) && mayBeFalse(definition)) return;
 			addSwitch(definition);
 			// A mode given as true (broken=true) is switched on, its values the call's other positionals.
 			if(given == Json(true) && definition.has("flag")) return;
@@ -199,8 +235,8 @@ namespace {
 			if(definition.has("fields")) {
 				value = pastedJson::orDecoded(given);
 			} else if(definition["path"].truthy() && takesList(definition["type"])) {
-				value = ftCall::separated(given, arguments["base"]);
-				noteCommas(value);
+				if(partsPaths) value = ftCall::separated(given, arguments["base"]);
+				noteSeveral(value);
 			} else if(definition["items"]["type"] == Json("integer")) {
 				value = numbersApart(given);
 			}
@@ -228,20 +264,35 @@ namespace {
 			return type.isList() || type == Json("array");
 		}
 
-		void noteCommas(const Json& paths) {
+		// The paths that a text which names nothing may list: any with commas between them, and those that are there
+		// where the text was not taken apart for them.
+		Strings severalIn(const Json& path) const {
+			if(!partsPaths) {
+				const Json::List present = pathsIn(path, arguments["base"]);
+				if(present.size() > 1) return Json(present).texts();
+			}
+			const Strings parts = commaParts(path.text());
+			if(parts.size() < 2 || text::contains(path.text(), "{") || isThere(arguments["base"], path.text())) return {};
+			return parts;
+		}
+
+		void noteSeveral(const Json& paths) {
 			for(const Json& path : givenValue::list(paths)) {
-				const Strings parts = commaParts(path.text());
-				if(parts.size() < 2 || text::contains(path.text(), "{") || isThere(arguments["base"], path.text())) continue;
-				commaHint = "; " + Json(path).plain() + " was read as one path: send several as a list, " + Json(parts).plain();
+				const Strings parts = severalIn(path);
+				if(parts.empty()) continue;
+				severalHint = "; " + Json(path).plain() + " was read as one path: send several as a list, " + Json(parts).plain();
 				return;
 			}
 		}
 
 		void addWord(const std::string& label, const Json& definition, const Json& item) {
-			if(definition["type"] == Json("integer") || item.isInteger()) {
-				positionals.push_back(std::to_string(item.integer()));
-			} else if(definition.has("fields")) {
+			if(definition.has("fields")) {
 				addFields(label, definition, item);
+			} else if(definition["path"].truthy() && item.isInteger()) {
+				// A folder named 2024.
+				positionals.push_back(wordOf(label, definition, item.text()));
+			} else if(definition["type"] == Json("integer") || item.isInteger()) {
+				positionals.push_back(std::to_string(item.integer()));
 			} else {
 				if(!item.isText()) fail(label + " must be a string");
 				positionals.push_back(wordOf(label, definition, item));
@@ -281,13 +332,16 @@ namespace {
 	}
 
 	// A path quoted twice ("\"a.txt\"") or a JSON list sent as one string ('["a.txt"]') names a file nobody
-	// meant, and a write would create it. Refused, naming the path meant, unless that very name exists.
+	// meant, and a write would create it. Refused, naming the path meant, unless that very name exists. Brackets that
+	// hold no JSON list are a name's own ([id]) or a glob's ([ab]*.[ch]).
 	void refuseWrappedPath(const std::string& path, const std::string& resolved, const std::string& label) {
 		const std::string quotes = "\"'`";
 		const bool isQuoted = quotes.find(path.front()) != text::npos || quotes.find(path.back()) != text::npos;
-		const bool isListed = path.front() == '[' && path.back() == ']';
+		Json listed;
+		if(path.front() == '[' && path.back() == ']') listed = Json::parse(path).value;
+		const bool isListed = listed.isList();
 		if((!isQuoted && !isListed) || files::exists(resolved) || files::isLink(resolved)) return;
-		if(isListed && Json::parse(path).value.size() > 1) {
+		if(listed.size() > 1) {
 			fail(label + " path " + path + " is a JSON list in one string, so nothing ran: pass the paths as a list, "
 				"not a string");
 		}

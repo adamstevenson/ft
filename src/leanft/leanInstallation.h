@@ -54,7 +54,8 @@ public:
 	// Whether turning off has something to take out again, or an agent to bring back.
 	bool holdsAdditions() const;
 
-	// The leanft that wrote the agent's file, the permissions and the record, '' when nothing tells.
+	// The leanft that wrote the agent's file, the permissions and the record, '' when nothing tells. A record of the
+	// first version names none; that is then the one the hooks call.
 	std::string writer() const;
 
 	// Leaves nothing of leanft's own behind.
@@ -78,6 +79,8 @@ private:
 	std::optional<std::string> agentTextBefore;
 	Json record;
 	Json recordBefore;
+	// The hook that runs the check, as it was at first.
+	std::string checkCommandBefore;
 	bool isForgotten = false;
 	bool isRecordLeft = false;
 

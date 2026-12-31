@@ -40,8 +40,8 @@ std::string hooksCommand::usage() {
 		"yours stays, and a copy of the file is made before it is written. So does a command of yours that runs a\n"
 		"hook and does other work: off names it and exits 1. An entry names this program by its whole path, so do\n"
 		"not commit a project's settings that hold one.\n\n"
-		"off --calling <program>[:<other path of it>...] takes out only the hooks whose command calls that program,\n"
-		"and leaves those of another installation; uninstall.sh uses it.\n\n";
+		"off --calling <program> takes out only the hooks whose command calls that program, and leaves those of another\n"
+		"installation; give it once more for each other path of the program. uninstall.sh uses it.\n\n";
 	for(const std::unique_ptr<hook>& hook : hookKinds::all()) words += "  " + row(*hook) + "\n";
 	return words + "\n" + GATES_COST + "\n";
 }
@@ -78,6 +78,7 @@ int hooksCommand::turnOn() {
 	sayShared(wanted, "is on already in a command of yours, which stays as it is: ");
 	sayNotes();
 	if(call.names.empty()) sayRest();
+	sayPreview();
 	return FT_OK;
 }
 
@@ -100,11 +101,12 @@ int hooksCommand::turnOff() {
 		say(title() + ": nothing is taken out");
 	}
 	sayShared(kept, "stays on, as this command of yours does more than run it; take it out by hand: ");
-	if(call.options.has(switchCall::CALLING)) {
-		sayOthers(kept);
-	} else {
+	if(call.called.empty()) {
 		sayNotes();
+	} else {
+		sayOthers(kept);
 	}
+	sayPreview();
 	if(!kept.empty()) return FT_ERROR;
 	return FT_OK;
 }
@@ -153,11 +155,14 @@ void hooksCommand::save(const std::string& outcome) const {
 	say(title() + ": " + outcome);
 	if(isWritten) {
 		switchReport::saySaved(folder.settings(), backup);
-	} else if(call.isDry && settings.hasChanged()) {
-		say("--- " + folder.settings() + " would become:\n" + settings.text());
-	} else {
+	} else if(!settings.hasChanged()) {
 		say("  settings: " + folder.settings() + ", which said so already");
 	}
+}
+
+void hooksCommand::sayPreview() const {
+	if(!call.isDry || !settings.hasChanged()) return;
+	say("--- " + folder.settings() + " would become:\n" + settings.text());
 }
 
 void hooksCommand::sayShared(const Strings& names, const std::string& outcome) const {
@@ -177,12 +182,16 @@ void hooksCommand::sayOthers(const Strings& kept) {
 	}
 }
 
-// Turning a hook on again mends its entry, but leaves a command of the owner's as it is.
 void hooksCommand::sayMissing(const hook& hook) const {
 	const std::string event = hook.place().event;
 	const Strings known = commandsOf(hook.name());
-	const std::string command = settings.hookCommand(event, known);
-	const hookUse use = hookUse::of(command, known);
+	sayMissing(hook, settings.plainCommand(event, known));
+	sayMissing(hook, settings.sharedCommand(event, known));
+}
+
+// Turning a hook on again mends its entry, but leaves a command of the owner's as it is.
+void hooksCommand::sayMissing(const hook& hook, const std::string& command) const {
+	const hookUse use = hookUse::of(command, commandsOf(hook.name()));
 	if(!use.runsOne) return;
 	const std::string missing = calledProgram::missing(use.programs.front());
 	if(missing.empty()) return;

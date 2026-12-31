@@ -34,8 +34,11 @@ pathMentions::pathMentions(const Strings& paths, const std::string& base) {
 	const std::string folder = text::trimRight(base, "/");
 	for(const std::string& path : paths) {
 		if(path.empty()) continue;
-		forms.emplace(path, path);
-		forms.emplace(shownPath::from(folder, path), path);
+		// A listing writes a line break in a name as \n, and data may hold the name as it is.
+		for(const std::string& form : {path, shownPath::from(folder, path)}) {
+			forms.emplace(form, path);
+			forms.emplace(shownPath::onOneLine(form), path);
+		}
 	}
 }
 

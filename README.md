@@ -130,7 +130,7 @@ into the programs, so run it again when your system has updated one of them, suc
 Check that it works:
 
 ```sh
-ft --version                 # ft 1.0.0
+ft --version                 # ft 1.0.1
 ft-mcp </dev/null            # prints nothing when the server can start, else the reason
 claude mcp get ftmcp         # Status: ✔ Connected
 ```

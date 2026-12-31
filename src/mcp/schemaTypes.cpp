@@ -68,6 +68,8 @@ void schemaTypes::readLists(Json& arguments, const Json& properties) {
 		const Json listed = listIn(value);
 		if(!listed.isNull()) {
 			value = listed;
+		} else if(value == Json("")) {
+			value = Json::list();
 		} else if(value.isText() || value.isNumber()) {
 			value = Json::list({value});
 		}
@@ -78,6 +80,9 @@ std::string schemaTypes::readScalars(Json& arguments, const Json& properties) {
 	std::string problem;
 	for(const std::string& name : givenValue::keys(arguments)) {
 		const std::string type = properties[name]["type"].text();
+		if(type == "string" && problem.empty() && std::as_const(arguments)[name] == Json(true)) {
+			problem = givenValue::booleanRefusal(name, true);
+		}
 		const bool isSwitch = type == "boolean";
 		if(!isSwitch && type != "integer" && type != "number") continue;
 		const Json given = std::as_const(arguments)[name];

@@ -1,7 +1,6 @@
 #include "patternSearch.h"
 
 #include "clippedLine.h"
-#include "encoding.h"
 #include "guardLimit.h"
 #include "files.h"
 #include "fileStretch.h"
@@ -16,6 +15,10 @@
 #include "wording.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
 #include <unordered_map>
 
 namespace {
@@ -24,6 +27,148 @@ namespace {
 	}
 
 	const std::string NUMBER_SOUGHT = "~\\\\d|\\d~";
+
+	// How often each of many texts stands in the lines of a file, over one another and inside longer texts too. All of
+	// them are looked for in one pass over a line (Aho-Corasick), which takes about as long for a thousand as for one.
+	class textCounter {
+	public:
+		explicit textCounter(matchPage::repeats counted) : countsWholeWords(counted == matchPage::repeats::WHOLE_WORDS) {}
+
+		// False once there are enough texts for one pass; the first is always taken. It must outlive the counter.
+		bool add(std::string_view text);
+		// Between the last text and the first line.
+		void link();
+		void read(std::string_view line);
+		// Of each text, in the order they were added, once the last line is read.
+		std::vector<long long> counts();
+
+	private:
+		// A byte of the texts takes 24 bytes of memory here.
+		static constexpr std::size_t MOST_BYTES = 1048576;
+		// A text from here on is looked for by itself: few lines are as long.
+		static constexpr std::size_t LONG_BYTES = 65536;
+
+		// The start of one or more texts; the first node is that of no byte.
+		struct node {
+			long long visits = 0;
+			std::uint32_t child = 0;
+			std::uint32_t sibling = 0;
+			// The longest end of this start that is a start too.
+			std::uint32_t shorter = 0;
+			char byte = 0;
+		};
+		struct soughtText {
+			std::string_view text;
+			// 0 for a long text, which is counted here.
+			std::uint32_t node = 0;
+			long long count = 0;
+		};
+
+		bool countsWholeWords;
+		std::vector<node> nodes{1};
+		// The nodes of one byte.
+		std::array<std::uint32_t, 256> starts{};
+		// Every node but the first, the shorter starts before the longer ones.
+		std::vector<std::uint32_t> byLength;
+		std::vector<soughtText> texts;
+		std::vector<std::size_t> longTexts;
+		std::size_t byteCount = 0;
+		std::size_t shortestBytes = SIZE_MAX;
+
+		std::uint32_t childOf(std::uint32_t parent, char byte) const;
+		std::uint32_t madeChildOf(std::uint32_t parent, char byte);
+		std::uint32_t after(std::uint32_t reached, char byte) const;
+	};
+
+	bool textCounter::add(std::string_view text) {
+		if(!texts.empty() && byteCount + text.size() > MOST_BYTES) return false;
+		byteCount += text.size();
+		shortestBytes = std::min(shortestBytes, text.size());
+		soughtText sought{text};
+		if(text.size() >= LONG_BYTES) {
+			longTexts.push_back(texts.size());
+		} else {
+			for(const char byte : text) sought.node = madeChildOf(sought.node, byte);
+		}
+		texts.push_back(sought);
+		return true;
+	}
+
+	std::uint32_t textCounter::childOf(std::uint32_t parent, char byte) const {
+		if(parent == 0) return starts[static_cast<unsigned char>(byte)];
+		std::uint32_t child = nodes[parent].child;
+		while(child != 0 && nodes[child].byte != byte) child = nodes[child].sibling;
+		return child;
+	}
+
+	std::uint32_t textCounter::madeChildOf(std::uint32_t parent, char byte) {
+		if(const std::uint32_t known = childOf(parent, byte)) return known;
+		const std::uint32_t made = static_cast<std::uint32_t>(nodes.size());
+		node child;
+		child.byte = byte;
+		child.sibling = nodes[parent].child;
+		nodes.push_back(child);
+		nodes[parent].child = made;
+		if(parent == 0) starts[static_cast<unsigned char>(byte)] = made;
+		return made;
+	}
+
+	// The longest start the bytes read end in, one byte further.
+	std::uint32_t textCounter::after(std::uint32_t reached, char byte) const {
+		while(reached != 0) {
+			if(const std::uint32_t longer = childOf(reached, byte)) return longer;
+			reached = nodes[reached].shorter;
+		}
+		return childOf(0, byte);
+	}
+
+	void textCounter::link() {
+		byLength.reserve(nodes.size());
+		for(std::uint32_t child = nodes[0].child; child != 0; child = nodes[child].sibling) byLength.push_back(child);
+		for(std::size_t index = 0; index < byLength.size(); index++) {
+			const node& parent = nodes[byLength[index]];
+			for(std::uint32_t child = parent.child; child != 0; child = nodes[child].sibling) {
+				nodes[child].shorter = after(parent.shorter, nodes[child].byte);
+				byLength.push_back(child);
+			}
+		}
+	}
+
+	void textCounter::read(std::string_view line) {
+		const std::size_t size = line.size();
+		if(size < shortestBytes) return;
+		std::uint32_t reached = 0;
+		for(std::size_t index = 0; index < size; index++) {
+			reached = after(reached, line[index]);
+			const bool isWordCut = countsWholeWords && index + 1 < size && text::isWordByte(line[index])
+				&& text::isWordByte(line[index + 1]);
+			if(!isWordCut) nodes[reached].visits++;
+		}
+		for(const std::size_t place : longTexts) {
+			soughtText& sought = texts[place];
+			std::string_view rest = line;
+			while(rest.size() >= sought.text.size()) {
+				const void* found = ::memmem(rest.data(), rest.size(), sought.text.data(), sought.text.size());
+				if(found == nullptr) break;
+				sought.count++;
+				rest.remove_prefix(static_cast<std::size_t>(static_cast<const char*>(found) - rest.data()) + sought.text.size());
+			}
+		}
+	}
+
+	// Where a start was reached, each shorter one it ends in stands as well.
+	std::vector<long long> textCounter::counts() {
+		for(auto longest = byLength.rbegin(); longest != byLength.rend(); ++longest) {
+			nodes[nodes[*longest].shorter].visits += nodes[*longest].visits;
+		}
+		std::vector<long long> counted;
+		for(const soughtText& sought : texts) {
+			long long count = sought.count;
+			if(sought.node != 0) count = nodes[sought.node].visits;
+			counted.push_back(count);
+		}
+		return counted;
+	}
 }
 
 bool matchPage::admits() {
@@ -37,26 +182,40 @@ bool matchPage::admits() {
 	return true;
 }
 
-void matchPage::tagRepeats(std::size_t from, byteStream& stream, const std::string& needle) {
+std::vector<matchPage::row> matchPage::takeRows(std::size_t from) {
+	const auto first = rows.begin() + static_cast<std::ptrdiff_t>(from);
+	std::vector<row> taken(std::make_move_iterator(first), std::make_move_iterator(rows.end()));
+	rows.erase(first, rows.end());
+	return taken;
+}
+
+void matchPage::tagRepeats(std::size_t from, const streamOpener& open, const std::string& needle, repeats counted) {
 	std::unordered_map<std::string_view, long long> copies;
 	const std::size_t rowTotal = rows.size();
 	for(std::size_t index = from; index < rowTotal; index++) {
-		if(rows[index].isAnchor) copies[withoutEndSpaces(rows[index].data)] = 0;
+		const std::string_view text = withoutEndSpaces(rows[index].data);
+		if(rows[index].isAnchor && !text.empty()) copies[text] = 0;
 	}
-	if(copies.empty()) return;
-	lineScan lines(stream, std::string(withoutEndSpaces(needle)));
-	std::string_view line;
-	while(lines.next(line)) {
-		const auto known = copies.find(withoutEndSpaces(encoding::withoutMark(line)));
-		if(known != copies.end()) known->second++;
+	auto next = copies.begin();
+	while(next != copies.end()) {
+		textCounter counter(counted);
+		auto each = next;
+		while(next != copies.end() && counter.add(next->first)) ++next;
+		counter.link();
+		const std::unique_ptr<byteStream> stream = open();
+		lineScan lines(*stream, std::string(withoutEndSpaces(needle)));
+		std::string_view line;
+		while(lines.next(line)) counter.read(line);
+		for(const long long count : counter.counts()) {
+			each->second = count;
+			++each;
+		}
 	}
-	// What follows the newline that ends the file reads as an empty line to an editor.
-	const auto emptyLine = copies.find("");
-	if(emptyLine != copies.end() && lines.isLineEnded()) emptyLine->second++;
 	for(std::size_t index = from; index < rowTotal; index++) {
 		row& row = rows[index];
-		if(!row.isAnchor) continue;
-		const long long count = copies[withoutEndSpaces(row.data)];
+		const auto known = copies.find(withoutEndSpaces(row.data));
+		if(!row.isAnchor || known == copies.end()) continue;
+		const long long count = known->second;
 		if(count < 2) continue;
 		row.shown.insert(row.shown.size() - 1, "  [" + std::to_string(count)
 			+ "x pin @" + std::to_string(row.number) + "]");
@@ -71,12 +230,15 @@ void matchPage::cutTo(std::size_t most) {
 	capped = true;
 }
 
-void matchPage::print() {
+void matchPage::print(const std::vector<row>& rows) {
 	for(const row& row : rows) {
+		if(row.isLabel) {
+			ftReport::label(row.shown);
+			continue;
+		}
 		ftReport::row(row.shown, row.data);
 		ftReport::file(row.path);
 	}
-	rows.clear();
 }
 
 std::string matchPage::shownWords() const {
@@ -122,17 +284,19 @@ long long patternSearch::searchFile(const std::string& path) {
 	const long long matchCount = searchLines(path);
 	if(shape.countsLines) showCount(path, matchCount);
 	if(page.rowCount() == firstRow) return matchCount;
-	if(shape.context > 0) showInContext(path, page.takeRows());
 	if(shape.tagsRepeats) tagRepeats(path, firstRow);
+	if(shape.context > 0) showInContext(path, page.takeRows(firstRow));
 	return matchCount;
 }
 
 void patternSearch::tagRepeats(const std::string& path, std::size_t firstRow) {
 	if(files::size(path) > guardLimit::LARGEST_FILE) {
 		untagged.push_back(path);
-	} else {
-		page.tagRepeats(firstRow, *targets.open(path), needle);
+		return;
 	}
+	matchPage::repeats counted = matchPage::repeats::ANYWHERE;
+	if(shape.context > 0) counted = matchPage::repeats::WHOLE_WORDS;
+	page.tagRepeats(firstRow, [&]() { return targets.open(path); }, needle, counted);
 }
 
 std::string patternSearch::untaggedWords(const Strings& files) {
@@ -151,6 +315,7 @@ long long patternSearch::searchLines(const std::string& path) {
 	while(lines.next(line)) {
 		const searchedLine searched = lookAt(line, {rowPath, lines.number()});
 		hints.note(searched, filter);
+		if(searched.mayPass) passingCount++;
 		if(searched.isUnchecked) uncheckedCount++;
 		if(!searched.isKept) continue;
 		matchCount++;
@@ -172,6 +337,7 @@ long long patternSearch::searchStretches(const std::string& path, long long size
 		std::vector<foundLine> found;
 		matchHints hints;
 		long long matchCount = 0;
+		long long passingCount = 0;
 		long long uncheckedCount = 0;
 		long long lineCount = 0;
 	};
@@ -190,6 +356,7 @@ long long patternSearch::searchStretches(const std::string& path, long long size
 		while(lines.next(line)) {
 			const searchedLine searched = lookAt(line, {rowPath, lines.number()});
 			read.hints.note(searched, filter);
+			if(searched.mayPass) read.passingCount++;
 			if(searched.isUnchecked) read.uncheckedCount++;
 			if(!searched.isKept) continue;
 			read.matchCount++;
@@ -202,6 +369,7 @@ long long patternSearch::searchStretches(const std::string& path, long long size
 		for(const foundLine& line : read.found) take(path, line.text, {rowPath, linesBefore + line.number});
 		hints.join(read.hints, linesBefore);
 		matchCount += read.matchCount;
+		passingCount += read.passingCount;
 		uncheckedCount += read.uncheckedCount;
 		linesBefore += read.lineCount;
 		stretches[stretch].reset();
@@ -214,11 +382,15 @@ searchedLine patternSearch::lookAt(std::string_view given, const linePlace& plac
 	const std::string_view line = markedLine::readFor(pattern, given);
 	const bool isMatched = regex::matches(pattern, line);
 	const bool isGivenUp = regex::lastFailed();
-	if(!isGivenUp && isMatched == shape.isInverted) return {line, place, isMatched, false, false};
+	const bool isLeftOut = !isGivenUp && isMatched == shape.isInverted;
+	const bool countsPassing = shape.isInverted && filter.filters();
+	if(isLeftOut && !countsPassing) return {line, place, isMatched, false, false, false};
 	const lineFilter::verdict verdict = filter.judged(line);
+	const bool mayPass = countsPassing && verdict != lineFilter::verdict::LEFT_OUT;
+	if(isLeftOut) return {line, place, isMatched, false, false, mayPass};
 	const bool passes = verdict == lineFilter::verdict::KEPT;
 	const bool isUnchecked = verdict == lineFilter::verdict::UNCHECKED || (isGivenUp && passes);
-	return {line, place, isMatched, passes && !isGivenUp, isUnchecked};
+	return {line, place, isMatched, passes && !isGivenUp, isUnchecked, mayPass};
 }
 
 void patternSearch::take(const std::string& path, std::string_view line, const linePlace& place) {
@@ -242,8 +414,12 @@ void patternSearch::showMatchesAlone(const std::string& path, std::string_view l
 	}
 }
 
-Strings patternSearch::matchesWithText(std::string_view line) const {
+Strings patternSearch::matchesWithText(std::string_view line) {
 	const Strings values = regexTools::matchedValues(pattern, line);
+	if(regex::lastFailed()) {
+		uncheckedCount++;
+		return {};
+	}
 	if(!text::isOneOf("", values)) return values;
 	// An empty value may be the first group of a match with text, which counts.
 	Strings kept;
@@ -282,7 +458,7 @@ void patternSearch::showCount(const std::string& path, long long matchCount) {
 	page.add({path, shown + ": " + counted + "\n", std::to_string(matchCount) + "\n"});
 }
 
-void patternSearch::showInContext(const std::string& path, const std::vector<matchPage::row>& matches) const {
+void patternSearch::showInContext(const std::string& path, const std::vector<matchPage::row>& matches) {
 	const std::string source = linePlace::sourceAmong(targets.paths(), path);
 	const std::unique_ptr<byteStream> stream = targets.open(path);
 	lineScan lines(*stream, "");
@@ -295,14 +471,13 @@ void patternSearch::showInContext(const std::string& path, const std::vector<mat
 		const long long number = lines.number();
 		const bool isBeforeMatch = match != matches.end() && number >= match->number - shape.context;
 		if(!isBeforeMatch && number > contextEnd) continue;
-		if(lastShown > 0 && number > lastShown + 1) ftReport::label("--\n");
+		if(lastShown > 0 && number > lastShown + 1) page.add({.path = path, .shown = "--\n", .data = "", .isLabel = true});
 		lastShown = number;
 		if(!isBeforeMatch || number < match->number) {
-			showContextLine(line, {source, number});
+			page.add({.path = path, .shown = contextLine(line, {source, number}), .data = "", .isLabel = true});
 			continue;
 		}
-		ftReport::row(match->shown, match->data);
-		ftReport::file(path);
+		page.add(*match);
 		contextEnd = number + shape.context;
 		++match;
 	}
@@ -310,9 +485,9 @@ void patternSearch::showInContext(const std::string& path, const std::vector<mat
 
 // Context prints as path-n-content, or n-content for one file. A line that matches too, but is on another page, keeps
 // the colons of a match.
-void patternSearch::showContextLine(std::string_view line, const linePlace& place) const {
+std::string patternSearch::contextLine(std::string_view line, const linePlace& place) const {
 	const searchedLine looked = lookAt(line, place);
 	std::string separator = "-";
 	if(looked.isKept) separator = ":";
-	ftReport::label(place.lead(separator) + clippedLine::besideMatch(looked.text, shape.clip).text + "\n");
+	return place.lead(separator) + clippedLine::besideMatch(looked.text, shape.clip).text + "\n";
 }

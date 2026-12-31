@@ -9,6 +9,7 @@
 #include "fileTree.h"
 #include "ftReport.h"
 #include "givenPath.h"
+#include "linkChain.h"
 #include "newFileMode.h"
 #include "pathKind.h"
 #include "process.h"
@@ -18,6 +19,8 @@
 #include "shownPath.h"
 #include "wording.h"
 
+#include <algorithm>
+#include <cerrno>
 #include <unordered_set>
 
 namespace {
@@ -38,9 +41,22 @@ namespace {
 		return "./" + path;
 	}
 
+	// GNU tar reads \056 in a name on its command line as a dot, and would pack another file. The other tars take the
+	// name as it is, and do not know the option against it.
+	bool wouldUnquote(const namedSources& sources) {
+		const Strings paths = sources.keys();
+		const bool hasBackslash = std::any_of(paths.begin(), paths.end(),
+			[](const std::string& path) { return text::contains(path, "\\"); });
+		if(!hasBackslash) return false;
+		const process::result version = process::run({.command = {"tar", "--version"}});
+		if(!version.started) fail("could not start tar: " + files::lastProblem());
+		return text::contains(version.output, "GNU tar");
+	}
+
 	// The tar program packs, so modes, links and long names come out the way every tar reads them.
 	Strings tarCommand(const std::string& target, const namedSources& sources) {
 		Strings command = {"tar", "-c", "-f", target};
+		if(wouldUnquote(sources)) command.push_back("--no-unquote");
 		for(const auto& [absolute, name] : sources) {
 			command.insert(command.end(), {"-C", files::folderOf(absolute), safeName(name)});
 		}
@@ -53,10 +69,19 @@ namespace {
 		fail("tar could not pack: it ended with exit code " + std::to_string(exit) + " and said nothing");
 	}
 
-	void writeCompressed(replacementFile& archive, std::unique_ptr<byteStream> content, const std::string& format) {
-		const std::unique_ptr<byteStream> packed = compression::packed(std::move(content), format);
-		if(archive.append(*packed) && packed->isSound()) return;
-		fail("cannot write " + shownPath::of(archive.path()) + ": " + files::lastProblem());
+	// A stream to compress, and what a failure to read it calls it.
+	struct namedContent {
+		byteStream& stream;
+		std::string name;
+	};
+
+	// The failures name the archive as it was given, and not the file that is to take its place.
+	void writeCompressed(replacementFile& archive, const namedContent& content, const std::string& format,
+		const std::string& shown) {
+		const std::unique_ptr<byteStream> packed = compression::packed(byteStream::relaying(content.stream), format);
+		if(archive.append(*packed)) return;
+		if(!content.stream.isSound()) fail("cannot read " + content.name + ": " + files::lastProblem());
+		fail("cannot write " + shown + ": " + files::lastProblem());
 	}
 
 	void writeTar(replacementFile& archive, const namedSources& sources) {
@@ -66,9 +91,10 @@ namespace {
 	}
 
 	// Compressed here, as tar itself needs the program of each format.
-	void writeCompressedTar(replacementFile& archive, const namedSources& sources, const std::string& format) {
+	void writeCompressedTar(replacementFile& archive, const namedSources& sources, const std::string& format,
+		const std::string& shown) {
 		programStream tar(tarCommand("-", sources));
-		writeCompressed(archive, byteStream::relaying(tar), format);
+		writeCompressed(archive, {tar, "what tar packs"}, format, shown);
 		const int exit = tar.finish();
 		if(exit != 0) failPacking(tar.said(), exit);
 	}
@@ -76,12 +102,15 @@ namespace {
 	class packing {
 	public:
 		explicit packing(const std::string& archive) : archive(archive), kind(archiveKind::of(archive)),
-			format(archiveKind::compressionOf(archive)) {
+			format(archiveKind::compressionOf(archive)), target(linkChain::followed(archive)) {
 			if(!compression::isWritten(format)) {
 				fail(shownPath::of(archive) + ": " + format + " is only read here; .xz holds the same compression");
 			}
+			if(target.empty()) {
+				fail(shownPath::of(archive) + " " + linkChain::of(archive).deadEndText() + "; nothing was written");
+			}
 			givenPath::requireCreatable(archive);
-			const std::string folder = files::folderOf(archive);
+			const std::string folder = files::folderOf(target);
 			if(!files::isFolder(folder)) fail("the folder " + shownPath::of(folder) + " does not exist");
 		}
 
@@ -105,15 +134,23 @@ namespace {
 		void write(bool isForced) {
 			const std::string shown = shownPath::of(archive);
 			if(kind == archiveKind::COMPRESSED_FILE) requireOneFile();
-			const bool existed = fileTree::occupied(archive);
-			if(fileTree::isFolder(archive)) fail(shown + " is a folder; name the archive to create");
+			requireFileBehindLink();
+			const bool existed = fileTree::occupied(target);
+			if(fileTree::isFolder(target)) fail(shown + " is a folder; name the archive to create");
 			if(existed && !isForced) fail(shown + " already exists; pass force to replace it");
 			const mode_t mode = modeToGive();
-			replacementFile partial(archive);
+			standingFile standing = standingFile::refused;
+			if(isForced) standing = standingFile::replaced;
+			replacementFile partial(target, standing);
 			if(partial.path().empty()) fail("cannot write " + shown + ": " + files::lastProblem());
 			fillIn(partial);
-			const replacedFile old(archive);
-			if(!old.giveWayTo(partial, mode)) fail("cannot write " + shown + ": " + files::lastProblem());
+			const replacedFile old(target, archive);
+			if(!old.giveWayTo(partial, mode)) {
+				if(errno == EEXIST && !isForced) {
+					fail(shown + " was made by another program meanwhile; nothing was written; pass force to replace it");
+				}
+				fail("cannot write " + shown + ": " + files::lastProblem());
+			}
 			report(existed);
 			const std::string ownerNote = old.ownerNote();
 			if(!ownerNote.empty()) ftReport::note(ownerNote);
@@ -131,6 +168,9 @@ namespace {
 		std::string kind;
 		// The compression, '' for none.
 		std::string format;
+		// Where the archive goes: the path given, or the file a link there leads to. A rename over the link would leave
+		// that file as it was.
+		std::string target;
 		namedSources sources;
 		std::unordered_set<std::string> namesTaken;
 		std::vector<archiveMember> members;
@@ -139,6 +179,15 @@ namespace {
 		Strings sockets;
 		// Those the tar program packs though they cannot be looked at here, as a path too long, each with the reason.
 		Strings uncounted;
+
+		// A link may lead to a device or a folder, whose place no archive is to take.
+		void requireFileBehindLink() const {
+			if(target == archive) return;
+			const std::optional<struct stat> status = files::status(target);
+			if(!status || pathKind::isFile(*status)) return;
+			fail(shownPath::of(archive) + " is a symlink to " + shownPath::of(target) + ", which is "
+				+ pathKind::phrase(*status) + ", not a file; nothing was written");
+		}
 
 		void requireOneFile() const {
 			const std::string wanted = shownPath::of(archive) + " would hold one compressed file, ";
@@ -156,19 +205,20 @@ namespace {
 			if(kind == archiveKind::ZIP) {
 				zipArchive::write(partial.path(), members);
 			} else if(kind == archiveKind::COMPRESSED_FILE) {
-				std::unique_ptr<byteStream> content = byteStream::ofFile(members[0].path);
-				if(!content) fail("cannot read " + shownPath::of(members[0].path) + ": " + files::lastProblem());
-				writeCompressed(partial, std::move(content), format);
+				const std::string source = shownPath::of(members[0].path);
+				const std::unique_ptr<byteStream> content = byteStream::ofFile(members[0].path);
+				if(!content) fail("cannot read " + source + ": " + files::lastProblem());
+				writeCompressed(partial, {*content, source}, format, shownPath::of(archive));
 			} else if(format.empty()) {
 				writeTar(partial, sources);
 			} else {
-				writeCompressedTar(partial, sources, format);
+				writeCompressedTar(partial, sources, format, shownPath::of(archive));
 			}
 		}
 
 		// That of the archive it replaces, so one kept private stays so; else a new file's.
 		mode_t modeToGive() const {
-			const std::optional<struct stat> replaced = files::status(archive);
+			const std::optional<struct stat> replaced = files::status(target);
 			if(replaced) return pathKind::modeOf(*replaced);
 			return newFileMode::allowed(0666);
 		}
@@ -180,11 +230,16 @@ namespace {
 		}
 
 		void refuseSelf(const std::string& absolute) const {
-			const std::string own = fileTree::located(archive);
-			const std::string shown = shownPath::of(archive);
-			if(own == absolute) fail(shown + " cannot pack itself");
+			refusePlace(archive, absolute);
+			if(target != archive) refusePlace(target, absolute);
+		}
+
+		void refusePlace(const std::string& place, const std::string& absolute) const {
+			const std::string own = fileTree::located(place);
+			if(own == absolute) fail(shownPath::of(archive) + " cannot pack itself");
 			if(!fileTree::isFolder(absolute) || !files::isInside(own, absolute)) return;
-			fail(shown + " would be inside " + shownPath::of(absolute) + ", which it packs; write it elsewhere");
+			fail(shownPath::of(place) + " would be inside " + shownPath::of(absolute)
+				+ ", which it packs; write it elsewhere");
 		}
 
 		void collect(const packedPath& source) {

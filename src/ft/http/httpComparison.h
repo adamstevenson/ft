@@ -29,7 +29,8 @@ private:
 	httpReport a;
 	httpReport b;
 
-	// The final url shows only after a redirect, and a header only when either side sent it.
+	// The final url shows only after a redirect, and a header only when either side sent it. The size of an answer to
+	// HEAD is the one announced.
 	std::vector<field> fields() const;
 	std::string sentence(const std::vector<field>& fields) const;
 	static void writeField(const field& field);

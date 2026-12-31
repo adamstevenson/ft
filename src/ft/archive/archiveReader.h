@@ -33,6 +33,8 @@ struct archiveEntry {
 	// A zip's own: the compressed bytes, and "deflate", "stored" ...; '' in a tar.
 	long long packed = 0;
 	std::string method;
+	// No reader gives the content of such an entry.
+	bool isEncrypted = false;
 
 	// The mode make() takes for an entry whose archive records none.
 	static constexpr long long NO_MODE = -1;
@@ -68,7 +70,8 @@ public:
 	virtual archiveEntries entries() = 0;
 	// Visits each file entry, in archive order, whatever the length of its name.
 	virtual void eachFile(const visitor& visit) = 0;
-	// The same by each file's index in what entries() gave before.
+	// The same by each file's index in what entries() gave before. Fails when the files are others by now, before it
+	// gives the content of one under the name of another.
 	void eachFileOf(const archiveEntries& known, const indexVisitor& visit);
 };
 

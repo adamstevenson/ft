@@ -8,14 +8,15 @@
 // named instead.
 struct shellWords {
 	Strings words;
-	// The first operator or expansion outside quotes ("|", "&&", "$", "a line break"), '' for none.
+	// The first operator outside quotes or expansion outside single ones ("|", "&&", "$", "a line break"), '' for none.
+	// $'x' and $"x" count as one with a $.
 	std::string syntax;
 	// Those with *, ? or [ outside quotes, and those that begin with a ~ outside them. They are no syntax, since many a
 	// program takes a pattern itself, and a word no file matches a shell hands on as it is.
 	Strings patterns;
 	bool isClosed = true;
 
-	// In a word that begins with one of verbatim, an operator is a character like any other.
+	// In a word that begins with one of verbatim, an operator or a $ is a character like any other.
 	static shellWords of(const std::string& line, const Strings& verbatim = {});
 	// Whether the words are the whole command: no shell syntax, and every quote closed.
 	bool isPlain() const { return syntax.empty() && isClosed; }

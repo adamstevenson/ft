@@ -6,18 +6,31 @@
 #include "files.h"
 #include "gitConfig.h"
 #include "gitNotes.h"
+#include "gitOptions.h"
 #include "givenPath.h"
 #include "givenValue.h"
+#include "process.h"
+#include "procTable.h"
 #include "regex.h"
 #include "shellWords.h"
+#include "wallClock.h"
 
 #include <algorithm>
+#include <csignal>
 #include <iterator>
 #include <map>
 
 namespace {
 	constexpr long long TIMEOUT = 60;
+	// How long a git whose time is up may take to remove its lock files, which needs a few milliseconds, and how often it
+	// is looked at meanwhile.
+	constexpr double CLEANUP_SECONDS = 2;
+	constexpr double LOOK_SECONDS = 0.005;
 	const Strings WRITERS = {"add", "restore", "commit"};
+	// shortlog's options whose value is the next word, so that word is no revision. -n and --committer take none there:
+	// they sort by number and group by committer.
+	const Strings SHORTLOG_VALUED = {"--author", "--grep", "--since", "--after", "--until", "--before", "--max-count",
+		"--skip", "--date", "--group"};
 
 	// git's exit code for options it does not take.
 	constexpr int USAGE_ERROR = 129;
@@ -170,17 +183,29 @@ namespace {
 		return folder;
 	}
 
+	// Killed at once, git would leave index.lock behind, and every later add or commit would fail on it.
+	void stopGit(pid_t git) {
+		procTable::signalTree(git, SIGTERM);
+		const double asked = wallClock::preciseNow();
+		while(!process::hasEnded(git) && wallClock::preciseNow() - asked < CLEANUP_SECONDS) wallClock::sleep(LOOK_SECONDS);
+		procTable::stopTree(git);
+	}
+
 	// An editor would wait for somebody at a terminal, and commit -e opens one beside -m, so git gets one that fails.
+	// A status would lock the index to write down the new times of files, and an add elsewhere would fail meanwhile.
+	// Names outside ASCII are printed as they are; config would list the setting for that as one of the repository's.
 	cappedRun::capture captured(const std::string& folder, const Strings& words) {
 		Strings command = {cappedRun::onPath("ft_git", "git"), "--no-pager", "-C", folder};
+		if(words[0] != "config") givenValue::append(command, {"-c", "core.quotePath=false"});
 		givenValue::append(command, words);
 		return cappedRun::of({.tool = "ft_git", .command = command, .folder = folder, .timeout = TIMEOUT,
-			.environment = {"GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=false"}});
+			.environment = {"GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=false", "GIT_OPTIONAL_LOCKS=0"}, .stop = stopGit});
 	}
 
 	// Whether a shortlog's words name a revision, in git's own reading. The short options go unread, as rev-parse takes
-	// the word after -n for its number.
-	bool namesRevision(const Strings& words, const std::string& folder) {
+	// the word after -n for its number, and so do values, as it looks for no revision after a word that is none.
+	bool namesRevision(const Strings& given, const std::string& folder) {
+		const Strings words = gitOptions::withoutValues(given, SHORTLOG_VALUED);
 		Strings command = {"rev-parse", "--revs-only", "--no-flags"};
 		const auto paths = std::ranges::find(words, "--");
 		std::copy_if(words.begin() + 1, paths, std::back_inserter(command),
@@ -190,19 +215,35 @@ namespace {
 	}
 
 	// Without a revision and a terminal git shortlog reads a log from its stdin, which is empty here, so it is given
-	// the HEAD it reads in a terminal. That goes first, as a word after a path is a path.
-	Strings withHead(Strings words, const std::string& folder) {
+	// the HEAD it reads in a terminal. That goes first, as a word after a path is a path. A diff is git's own, whatever
+	// program the config names for it.
+	Strings asRun(Strings words, const std::string& folder) {
 		if(words[0] == "shortlog" && !namesRevision(words, folder)) words.insert(words.begin() + 1, "HEAD");
+		if(words[0] == "diff") words.insert(words.begin() + 1, "--no-ext-diff");
 		return words;
 	}
 
 	void maskConfig(cappedRun::capture& capture, const std::string& folder, const Strings& asked) {
 		const cappedRun::capture listing = captured(folder, {"config", "-z", "--list"});
-		if(listing.exit != 0) fail("ft_git: the config is not shown, as what to mask in it could not be read");
+		if(listing.exit != 0) {
+			std::string reason = text::trim(gitConfig::masked({"config", "--list"}, listing.errors, {}));
+			if(!reason.empty()) reason = ": " + reason;
+			fail("ft_git: the config is not shown, as what to mask in it could not be read" + reason);
+		}
 		const Strings secrets = gitConfig::longSecrets(listing.output);
 		for(std::string* printed : {&capture.output, &capture.errors}) {
 			*printed = gitConfig::masked(asked, *printed, secrets);
 		}
+	}
+
+	// The lock of the index that is there after a writer was killed, be it its own or that of another git; '' for none.
+	std::string leftLock(const std::string& folder) {
+		const cappedRun::capture named = captured(folder, {"rev-parse", "--git-path", "index.lock"});
+		if(named.exit != 0) return "";
+		const std::string lock = givenPath::under(folder, text::trimRight(named.output, "\n"));
+		if(!files::exists(lock)) return "";
+		return lock + " is still there, and until it is gone git refuses every add and commit; remove it once no other git "
+			"runs in this repository";
 	}
 
 	std::string statusOf(const cappedRun::capture& capture) {
@@ -218,9 +259,13 @@ ftResult gitRun::run(const Json& arguments) {
 	const std::string folder = folderIn(arguments);
 	const Strings asked = gitReads::words(arguments);
 	checkCommand(asked);
-	cappedRun::capture capture = captured(folder, withHead(asked, folder));
+	cappedRun::capture capture = captured(folder, asRun(asked, folder));
 	if(asked[0] == "config") maskConfig(capture, folder, asked);
 	ftResult result = cappedRun::result(statusOf(capture), capture);
+	if(capture.timedOut && text::isOneOf(asked[0], WRITERS)) {
+		const std::string lock = leftLock(folder);
+		if(!lock.empty()) result.notes.push_back(lock);
+	}
 	const std::string split = gitReads::splitLayout(asked);
 	if(capture.exit != 0 && !split.empty()) result.notes.push_back(split);
 	// A failed or killed run may not have written all, and a list under a cut output would read as one of what is shown.

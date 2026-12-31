@@ -34,6 +34,8 @@ namespace {
 	const std::string CLUSTER = "~^-([A-Za-z]+)([A-Za-z]\\d*)$~";
 	// Options that make a reading command write a file or run another program.
 	const Strings WRITING_OPTIONS = {"--output", "--ext-diff", "--open-files-in-pager"};
+	// diff's options that begin as one of these and only choose the sign before a line.
+	const std::string LINE_SIGNS = "--output-indicator-";
 	// The options that say how git writes a commit: a | or a < in one is a character, as no shell reads it.
 	const Strings LAYOUTS = {"--format=", "--pretty="};
 	// The short options of git grep that take the rest of their token as a value.
@@ -43,15 +45,15 @@ namespace {
 	// of an option for the option.
 	bool namesWriting(const std::string& option) {
 		const std::string name = option.substr(0, option.find('='));
-		if(name.size() < 3) return false;
+		if(name.size() < 3 || text::startsWith(name, LINE_SIGNS)) return false;
 		return std::ranges::any_of(WRITING_OPTIONS, [&](const std::string& writing) {
 			return text::startsWith(writing, name) || text::startsWith(name, writing);
 		});
 	}
 
-	// git grep opens a pager for an O anywhere in a cluster of short options, as in -nO.
+	// git grep opens a pager for an O anywhere in a cluster of short options, as in -nO. For diff and log -O names a file
+	// to read, with the order of the names.
 	bool opensPager(const std::string& subcommand, const std::string& option) {
-		if(text::startsWith(option, "-O")) return true;
 		if(subcommand != "grep" || !text::startsWith(option, "-") || text::startsWith(option, "--")) return false;
 		const std::size_t valued = option.find_first_of(GREP_VALUED);
 		return option.find('O') < valued;

@@ -44,7 +44,7 @@ namespace {
 		std::optional<Json> takeValue() override {
 			const std::string_view opening = take(2);
 			if(opening == "N;") return nullptr;
-			if(opening == "b:") return takeUntil(';') == "1";
+			if(opening == "b:") return takeTruth();
 			if(opening == "i:") return takeInteger();
 			if(opening == "d:") return takeReal();
 			if(opening == "s:") {
@@ -56,12 +56,24 @@ namespace {
 			if(opening == "O:") return openedObject();
 			if(opening == "C:") return takeOwnFormat();
 			if(opening == "E:") {
-				const std::string enumCase = takeText();
+				const Json enumCase = documentText::ofText(takeText());
 				expect(";");
-				return text::replace(":", "::", enumCase);
+				return text::replace(":", "::", enumCase.textView());
 			}
-			if(opening == "r:" || opening == "R:") return "reference to value " + std::string(takeUntil(';'));
+			if(opening == "r:" || opening == "R:") return takeReference();
 			return broken();
+		}
+
+		Json takeTruth() {
+			const std::string_view digit = takeUntil(';');
+			if(digit != "1" && digit != "0") return broken();
+			return digit == "1";
+		}
+
+		Json takeReference() {
+			const std::string_view number = takeUntil(';');
+			if(!text::isDigits(number)) return broken();
+			return "reference to value " + std::string(number);
 		}
 
 		Json takeInteger() {
@@ -78,7 +90,7 @@ namespace {
 			if(digits == "-INF") return documentText::ofReal(-INFINITY);
 			if(digits == "NAN") return documentText::ofReal(NAN);
 			if(!text::isNumeric(digits)) return broken();
-			return text::toReal(digits);
+			return documentText::ofReal(text::toReal(digits));
 		}
 
 		// The pairs between { and } are to go into fields.
@@ -115,14 +127,14 @@ namespace {
 		}
 
 		std::optional<Json> openedObject() {
-			Json fields = Json::object({{"__class", takeText()}});
+			Json fields = Json::object({{"__class", documentText::ofText(takeText())}});
 			expect(":");
 			return openedPairs(std::move(fields));
 		}
 
 		// A class that wrote its content in a format of its own.
 		Json takeOwnFormat() {
-			Json fields = Json::object({{"__class", takeText()}});
+			Json fields = Json::object({{"__class", documentText::ofText(takeText())}});
 			expect(":");
 			const std::size_t length = takeCount();
 			expect("{");

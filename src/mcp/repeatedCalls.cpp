@@ -12,6 +12,8 @@ namespace {
 	constexpr std::size_t RUN_LENGTH = 3;
 	// The tools that already loop or run in the background.
 	const Strings LOOPS = {"each", "retry", "job"};
+	// What ft_show applies to each of its files as to the one of file.
+	const Strings PARTS_OF_EACH = {"start", "end", "last", "bytes", "around", "from", "to", "hex", "clip", "map"};
 
 	// Whether ft_each can take calls of the tool together.
 	bool isLoopable(const std::string& tool) {
@@ -85,6 +87,15 @@ namespace {
 		return " base=" + Json(base).plain();
 	}
 
+	// " start=1 end=40", the arguments but the one named.
+	std::string argumentsBeside(const std::string& parameter, const Json& arguments) {
+		std::string words;
+		for(const auto& [name, value] : arguments.fields()) {
+			if(name != parameter) words += " " + name + "=" + value.plain();
+		}
+		return words;
+	}
+
 	bool allNameFiles(const Json::List& values, const std::string& base) {
 		for(const Json& value : values) {
 			if(!value.isText()) return false;
@@ -112,7 +123,8 @@ namespace {
 	// Calls of one tool in a row that differ in a single argument are a shell loop written out by hand: each costs
 	// a turn, where one call does them all. The third such call's reply ends with that call, once a run, as a model that
 	// goes on has read it: the tool's own list form when it has one (file varies, files takes them all), else the ft_each
-	// call with {item} standing where the varying value went.
+	// call with {item} standing where the varying value went. ft_each shows only the first line of each answer, so reads
+	// and searches of one file each are sent to the list with their other arguments kept.
 	class repeatedCalls : public callAdvisor {
 	public:
 		explicit repeatedCalls(const toolTable& tools) : tools(tools) {}
@@ -132,7 +144,7 @@ namespace {
 			const std::string list = listParameter(longer);
 			if(!list.empty()) {
 				return {differ + tool + " call takes them all, and the rest: " + list + "=" + Json(longer.values).plain()
-					+ baseArgument(base)};
+					+ argumentsBeside(longer.differs.parameter, call) + baseArgument(base)};
 			}
 			if(toolMentions::isHidden("each")) return {};
 			longer.differs.in(call) = "{item}";
@@ -181,12 +193,21 @@ namespace {
 			return {tool, arguments, differs, values};
 		}
 
+		// Whether the list form of the call's tool takes this argument too.
+		static bool isKeptByList(const alikeCalls& calls, const std::string& name) {
+			if(name == calls.differs.parameter || name == "base") return true;
+			return calls.tool == "ft_show" && calls.differs.parameter == "file" && text::isOneOf(name, PARTS_OF_EACH);
+		}
+
 		// The list parameter that takes every value of the varying one (files for file, urls for url), or ''. Only for a call
-		// that names nothing else but base: a list form may not take the single form's options.
+		// whose other arguments that list form is known to take.
 		std::string listParameter(const alikeCalls& calls) const {
+			const bool isOnlyFile = calls.differs.parameter == "files"
+				&& givenValue::list(calls.arguments["files"]).size() == 1;
+			if(calls.tool == "ft_grep" && isOnlyFile) return "files";
 			if(!calls.differs.item.empty()) return "";
 			for(const std::string& name : givenValue::keys(calls.arguments)) {
-				if(name != calls.differs.parameter && name != "base") return "";
+				if(!isKeptByList(calls, name)) return "";
 			}
 			const std::string plural = calls.differs.parameter + "s";
 			for(const std::shared_ptr<const mcpTool>& tool : tools) {

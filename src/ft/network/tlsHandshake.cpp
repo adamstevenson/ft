@@ -20,12 +20,17 @@ namespace {
 		void operator()(SSL* session) const { SSL_free(session); }
 	};
 
+	using contextPointer = std::unique_ptr<SSL_CTX, releaseContext>;
 	using sessionPointer = std::unique_ptr<SSL, releaseSession>;
+
+	contextPointer clientContext() {
+		return contextPointer(SSL_CTX_new(TLS_client_method()));
+	}
 
 	// One that asks for the server of this name on the socket; nothing when OpenSSL cannot make it, as where its
 	// settings leave it no cipher.
 	sessionPointer sessionOn(int socket, const std::string& serverName) {
-		const std::unique_ptr<SSL_CTX, releaseContext> context(SSL_CTX_new(TLS_client_method()));
+		const contextPointer context = clientContext();
 		if(!context) return nullptr;
 		if(SSL_CTX_set_min_proto_version(context.get(), TLS1_VERSION) != 1) return nullptr;
 		SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
@@ -92,4 +97,10 @@ tlsHandshake tlsHandshake::on(int socket, const std::string& givenName, int time
 	handshake.bits = SSL_get_cipher_bits(session.get(), nullptr);
 	handshake.chain = chainOf(session.get());
 	return handshake;
+}
+
+int tlsHandshake::securityLevel() {
+	const contextPointer context = clientContext();
+	if(!context) return 0;
+	return SSL_CTX_get_security_level(context.get());
 }

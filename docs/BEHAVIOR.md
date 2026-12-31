@@ -38,6 +38,8 @@ What ft does in the cases where a simpler program would go wrong. The test suite
   replaces or follows.
 - Line numbers and hints in a batch mean the lines of the original file, whatever the edits before them did. A line
   that an earlier edit changed cannot be addressed again.
+- The MCP tool `ft_batch` writes nothing when a key beside the files is a switch misspelled, such as `dry_run`, whatever
+  its value. A file of that name takes its edits under it.
 - `batch` refuses a file given twice and a `replace` without `with`, says when PCRE gave up, and keeps the indentation
   when the first word of a line is deleted. It reads the file after the batch has arrived. A command `in` the path of
   one of its files is for that one alone.
@@ -120,7 +122,8 @@ What ft does in the cases where a simpler program would go wrong. The test suite
   could not enter.
 - A declaration ends where its own language ends it: a quote, a brace or a backslash in a raw text of C++, Rust, C#,
   Swift, Kotlin or PostgreSQL is part of the text, and so is an apostrophe between two tags of JSX. A here-document
-  ends at a line that holds its word alone. Of `#if` and `#else` each part is read as if the other were not there.
+  ends at a line that holds its word alone, and a text of Perl such as `qq{...}`, `s{...}{...}` or `"..."` at its own
+  end, also lines below. Code in such a text, that of an `s{...}{...}e` too, makes no block. Of `#if` and `#else` each part is read as if the other were not there.
 - An SQL statement ends at its `;`, a stored program at the `end` of its block, and either at a `GO` or `/` on a line of
   its own. What an Oracle program declares before its `begin`, other programs too, belongs to it.
 - `show` takes one part of a file at a time: line numbers, `--around`, `--from`, `--last` or `--bytes`, and refuses two
@@ -230,7 +233,9 @@ What ft does in the cases where a simpler program would go wrong. The test suite
   line called a total that is the sum of others, nor a last one without a name, but always one that names a suite. A
   suite that failed beside a runner such as jest counts with it. It counts planned TAP tests that did not run, and failures no summary counts, as failed.
   Where none is counted but a line sums up failures in words it does not read, as pytest's or Go's, it quotes the line
-  and does not say that all passed.
+  and does not say that all passed. That holds for the closing lines of Maven, dotnet, GoogleTest, CTest, prove, Swift
+  and Deno too. What tests print themselves counts for nothing where the runner sets it apart, as jest's `console.log`
+  blocks and vitest's `stdout |` do, nor does jest's list of open handles.
 
 ## Running programs, and the server
 

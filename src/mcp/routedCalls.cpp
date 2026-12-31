@@ -1,6 +1,5 @@
 #include "routedCalls.h"
 
-#include "givenValue.h"
 #include "json.h"
 #include "orderedMap.h"
 #include "regex.h"
@@ -44,8 +43,14 @@ namespace {
 		{"type", "~^[fdl]$~"}, {"size", "~^[+-]?\\d+[ckMG]$~"}, {"newer", "~^-\\d+$~"},
 	};
 	const Strings NUMBERS = {"context", "depth", "pid"};
-	// What grep, given none of -E, -P and -F, reads in another way than a PCRE.
-	const std::string BASIC_ONLY = R"re(~\\[+?{}()|<>\d]|(?<!\\)[+?{}()|]~)re";
+	// The parameter that takes several values, with commas between them.
+	const std::string LISTED = "include";
+	// What grep, given none of -E, -P and -F, reads in another way than a PCRE: escapes and operators, a * at the start,
+	// and a $ before the end or a ^ after the start, unless escaped or in brackets, which are characters there.
+	const std::string BASIC_ONLY = R"re(~\\[+?{}()|<>\d]|(?<!\\)[+?{}()|]|^\^?\*)re"
+		R"re(|^\^?+(?:\\.|\[\^?\]?(?:\[:\w+:\]|[^\]])*+\]|[^\\[$^])*+(?:\$(?!\z)|\^)~s)re";
+	// The start or the end of a word as grep -E writes it, which a PCRE reads as the bare < or >.
+	const std::string WORD_MARK = R"re(~^(?:\\[^<>]|[^\\])*+\\[<>]~)re";
 
 	class callReader {
 	public:
@@ -57,7 +62,7 @@ namespace {
 				if(!take(arguments[at])) return "";
 			}
 			if(!addPlain()) return "";
-			givenValue::append(words, givenValue::distinct(parameters));
+			for(const auto& [name, written] : parameters) words.push_back(name + "=" + written);
 			return text::join(" ", words);
 		}
 
@@ -66,7 +71,9 @@ namespace {
 		const Strings& arguments;
 		std::size_t at = 0;
 		Strings words = {form.tool};
-		Strings parameters;
+		// Each as the call writes its value.
+		orderedMap<std::string, std::string> parameters;
+		Strings listed;
 		Strings plain;
 		std::string lettersGiven;
 
@@ -91,10 +98,21 @@ namespace {
 			if(parameter.empty()) return true;
 			const std::string* shape = PLAIN_VALUES.find(parameter);
 			if(shape != nullptr && !regex::matches(*shape, value)) return false;
+			if(parameter == LISTED) {
+				if(!text::isOneOf(value, listed)) listed.push_back(value);
+				parameters[parameter] = Json(text::join(",", listed)).plain();
+				return true;
+			}
 			if(parameter == "newer") value = value.substr(1) + "d";
-			std::string written = Json(value).plain();
-			if(text::isOneOf(parameter, NUMBERS)) written = value;
-			parameters.push_back(parameter + "=" + written);
+			if(text::isOneOf(parameter, NUMBERS)) return give(parameter, value);
+			return give(parameter, Json(value).plain());
+		}
+
+		// Whether the parameter has this value alone, as a call takes each once.
+		bool give(const std::string& parameter, const std::string& written) {
+			const std::string* earlier = parameters.find(parameter);
+			if(earlier != nullptr) return *earlier == written;
+			parameters[parameter] = written;
 			return true;
 		}
 
@@ -103,7 +121,9 @@ namespace {
 			for(const char letter : letters) {
 				const std::string* added = form.letters.find(std::string(1, letter));
 				if(added == nullptr) return false;
-				if(!added->empty()) parameters.push_back(*added);
+				if(added->empty()) continue;
+				const std::size_t equals = added->find('=');
+				if(!give(added->substr(0, equals), added->substr(equals + 1))) return false;
 			}
 			lettersGiven += letters;
 			return true;
@@ -111,20 +131,23 @@ namespace {
 
 		bool addPlain() {
 			if(!form.first.empty()) {
-				if(plain.empty() || isBasic(plain[0])) return false;
+				if(plain.empty() || readsOtherwise(plain[0])) return false;
 				words.push_back(form.first + "=" + Json(plain[0]).plain());
 				plain.erase(plain.begin());
 			}
 			if(form.list.empty()) return true;
-			const bool startsHere = form.startsHere || text::isOneOf("recursive=true", parameters);
+			const bool startsHere = form.startsHere || parameters.has("recursive");
 			if(plain.empty() && startsHere) plain.push_back(".");
 			if(plain.empty()) return false;
 			words.push_back(form.list + "=" + Json(plain).plain());
 			return true;
 		}
 
-		bool isBasic(const std::string& pattern) const {
-			return lettersGiven.find_first_of("EPF") == text::npos && regex::matches(BASIC_ONLY, pattern);
+		// Whether grep, with the letters given, takes the pattern for another one than ft_grep does.
+		bool readsOtherwise(const std::string& pattern) const {
+			if(lettersGiven.find_first_of("PF") != text::npos) return false;
+			if(text::contains(lettersGiven, "E")) return regex::matches(WORD_MARK, pattern);
+			return regex::matches(BASIC_ONLY, pattern);
 		}
 	};
 }

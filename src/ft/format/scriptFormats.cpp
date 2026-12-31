@@ -266,7 +266,7 @@ namespace {
 		bool isProgram() const override { return true; }
 
 		const blockStyle& blocks() const override {
-			static const bracedBlocks braces({.lineComments = {"#"}, .hasBlockComments = false, .longQuotes = "",
+			static const bracedBlocks braces({.lineComments = {"#"}, .hasBlockComments = false, .longQuotes = "\"'`",
 				.heredoc = PERL_HEREDOC, .indentedHeredocs = "~", .isPerl = true});
 			return braces;
 		}

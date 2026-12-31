@@ -11,13 +11,13 @@
 #include "givenPath.h"
 #include "newFileMode.h"
 #include "pathsOnDisk.h"
-#include "replacementFile.h"
 #include "shownPath.h"
 #include "standingEntries.h"
 #include "wording.h"
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 	using kind = archiveEntry::kind;
@@ -36,8 +36,10 @@ namespace {
 			for(const archiveEntry& entry : entries) fileTree::requireCreatableLength(destination(entry.name));
 			pathsOnDisk found(to);
 			refuseUnsafe(found);
+			refuseEncrypted();
 			findReplacements(found);
 			findPlaces();
+			findCopied();
 		}
 
 		int extract(bool isForced, long long limit) {
@@ -49,15 +51,23 @@ namespace {
 			if(!files::isFolder(to) && !files::makeFolder(to, 0777, true)) {
 				fail("cannot create " + shownPath::of(to) + ": " + files::lastProblem());
 			}
+			if(isForced) whenOccupied = standingFile::replaced;
 			const std::optional<ftError> stopped = failureOf([&]() { writeAll(); });
 			if(stopped) {
-				fail(stopped->message + "; stopped with " + tally.label() + " written into " + shownPath::of(to));
+				fail(stopped->message + "; stopped with " + tally.label() + " written into " + shownPath::of(to)
+					+ replacedAlready() + unsetModes("; "));
 			}
 			report(limit);
 			return FT_OK;
 		}
 
 	private:
+		// A file and the mode it is to have in the end.
+		struct lateMode {
+			std::string name;
+			mode_t mode;
+		};
+
 		std::string archive;
 		std::string to;
 		std::unique_ptr<archiveReader> reader;
@@ -66,6 +76,10 @@ namespace {
 		// The index of a file entry => that of the entry at whose place its content is written: its own, or the first
 		// hard link to it where a later entry has its name.
 		std::unordered_map<std::size_t, std::size_t> places;
+		// The indexes of the file entries that hard links are copied from.
+		std::unordered_set<std::size_t> copiedFrom;
+		// What becomes of a file that is there although the check found none.
+		standingFile whenOccupied = standingFile::refused;
 		transferTally tally;
 		// The existing files the extraction would replace.
 		orderedMap<std::string, bool> replaced;
@@ -74,7 +88,10 @@ namespace {
 		long long skipped = 0;
 		// One for each file that has another owner than the one it replaced.
 		Strings ownerNotes;
-		Strings foldersWithoutMode;
+		std::vector<lateMode> lateModes;
+		// The indexes of the folders made or found there so far.
+		std::vector<std::size_t> foldersReached;
+		Strings withoutMode;
 		Strings withoutTime;
 
 		static std::unique_ptr<archiveReader> readerFor(const std::string& archive, const std::string& to) {
@@ -98,6 +115,16 @@ namespace {
 			if(refused.empty()) return;
 			fail("refused " + quantity::of(refused.size(), "unsafe entry", "unsafe entries")
 				+ ", so nothing was extracted: " + briefList::of(refused));
+		}
+
+		void refuseEncrypted() const {
+			Strings encrypted;
+			for(const archiveEntry& entry : entries) {
+				if(entry.type == kind::file && entry.isEncrypted) encrypted.push_back(shownPath::onOneLine(entry.name));
+			}
+			if(encrypted.empty()) return;
+			fail(shownPath::of(archive) + " holds " + quantity::of(encrypted.size(), "encrypted file", "encrypted files")
+				+ ", which ft cannot decrypt, so nothing was extracted: " + briefList::of(encrypted));
 		}
 
 		// archiveSafety's reasons, which list marks too, then a path or a target through a link already on disk.
@@ -150,19 +177,45 @@ namespace {
 			}
 		}
 
+		// Once every place is known, as an archive may hold a hard link before its file.
+		void findCopied() {
+			for(std::size_t index = 0; index < entries.size(); index++) {
+				const std::optional<std::size_t> content = standing.contentOf(index);
+				if(standing.isReplaced(index) || !content) continue;
+				if(places.at(*content) != index) copiedFrom.insert(*content);
+			}
+		}
+
+		// What is written gets its modes when the writing fails as well, and the first problem is the one told.
 		void writeAll() {
-			extractionFolders folders(to);
+			extractionFolders folders(to, modesAtWork());
+			std::optional<ftError> problem = failureOf([&]() { writeEntries(folders); });
+			const std::optional<ftError> lateProblem = applyLateAttributes(folders);
+			if(!problem) problem = lateProblem;
+			if(problem) fail(problem->message, problem->exitCode);
+		}
+
+		void writeEntries(extractionFolders& folders) {
 			writeFolders(folders);
 			reader->eachFileOf(entries,
 				[&](std::size_t index, byteStream& content) { writeFile(folders, index, content); });
 			writeLinks(folders);
-			applyFolderAttributes(folders);
+		}
+
+		// Until everything is written a folder is closed to all it will be closed to, except to its owner.
+		extractionFolders::folderModes modesAtWork() const {
+			extractionFolders::folderModes modes;
+			for(std::size_t index = 0; index < entries.size(); index++) {
+				if(isFolderToMake(index)) modes[entries[index].name] = modeFor(entries[index]) | S_IRWXU;
+			}
+			return modes;
 		}
 
 		void writeFolders(extractionFolders& folders) {
 			for(std::size_t index = 0; index < entries.size(); index++) {
 				if(!isFolderToMake(index)) continue;
 				folders.made(entries[index].name);
+				foldersReached.push_back(index);
 				tally.countFolder();
 			}
 		}
@@ -180,7 +233,11 @@ namespace {
 			if(place == places.end() || entries[place->second].name.empty()) return;
 			const archiveEntry& file = entries[index];
 			const filePlace target = placeOf(folders, entries[place->second].name);
-			keepNote(atomicFile::fromStream(target, content, modeFor(file)));
+			const mode_t mode = modeFor(file);
+			mode_t firstMode = mode;
+			if(copiedFrom.contains(index)) firstMode |= S_IRUSR;
+			keepNote(atomicFile::fromStream(target, content, firstMode, whenOccupied));
+			if(firstMode != mode) lateModes.push_back({entries[place->second].name, mode});
 			keepTime(target, file);
 			tally.countFile(file.size);
 			written[target.name] = file.size;
@@ -208,10 +265,7 @@ namespace {
 
 		void writeLink(extractionFolders& folders, const archiveEntry& entry) {
 			const filePlace target = placeOf(folders, entry.name);
-			replacementFile link(target.path);
-			if(link.path().empty() || !link.installLink(entry.target)) {
-				fail("cannot make the link " + shownPath::of(target.name) + ": " + files::lastProblem());
-			}
+			atomicFile::link(entry.target, target, whenOccupied);
 			tally.countLink();
 			written[target.name] = 0;
 		}
@@ -231,7 +285,7 @@ namespace {
 				return;
 			}
 			const filePlace target = placeOf(folders, entry.name);
-			keepNote(atomicFile::copy(source, target, modeFor(entry)));
+			keepNote(atomicFile::copy(source, target, modeFor(entry), whenOccupied));
 			keepTime(target, entry);
 			const long long size = files::size(target.path);
 			tally.countFile(size);
@@ -239,26 +293,58 @@ namespace {
 		}
 
 		// Last, so that a folder the archive marks read-only is still written into first and no write moves its time,
-		// and deepest first, as a folder that may not be entered closes all below it.
-		void applyFolderAttributes(extractionFolders& folders) {
-			for(const std::size_t index : foldersDeepestFirst()) {
-				const archiveEntry& entry = entries[index];
-				const std::string path = folders.made(entry.name);
-				if(!files::setMode(path, modeFor(entry))) foldersWithoutMode.push_back(destination(entry.name));
-				keepTime({path, destination(entry.name)}, entry);
+		// and deepest first, as a folder that may not be entered closes all below it. One that cannot be reached keeps no
+		// other from its attributes; answers the first problem.
+		std::optional<ftError> applyLateAttributes(extractionFolders& folders) {
+			std::optional<ftError> first;
+			for(const lateMode& late : lateModes) {
+				const std::optional<ftError> problem = failureOf([&]() { applyFileMode(folders, late); });
+				if(!first) first = problem;
 			}
+			for(const std::size_t index : foldersDeepestFirst()) {
+				const std::optional<ftError> problem = failureOf([&]() { applyFolderAttributes(folders, entries[index]); });
+				if(!first) first = problem;
+			}
+			return first;
 		}
 
-		// The indexes of those to make.
+		void applyFileMode(extractionFolders& folders, const lateMode& late) {
+			const std::string path = folders.standing(late.name);
+			if(files::isLink(path) || !files::setMode(path, late.mode)) withoutMode.push_back(destination(late.name));
+		}
+
+		void applyFolderAttributes(extractionFolders& folders, const archiveEntry& entry) {
+			const filePlace target(folders.entered(entry.name), destination(entry.name));
+			if(!files::setMode(target.path, modeFor(entry))) withoutMode.push_back(target.name);
+			keepTime(target, entry);
+		}
+
+		// The indexes of those reached.
 		std::vector<std::size_t> foldersDeepestFirst() const {
 			std::vector<std::pair<std::ptrdiff_t, std::size_t>> byDepth;
-			for(std::size_t index = 0; index < entries.size(); index++) {
-				if(isFolderToMake(index)) byDepth.emplace_back(-std::ranges::count(entries[index].name, '/'), index);
+			for(const std::size_t index : foldersReached) {
+				byDepth.emplace_back(-std::ranges::count(entries[index].name, '/'), index);
 			}
 			std::ranges::sort(byDepth);
 			std::vector<std::size_t> indexes;
 			for(const auto& [depth, index] : byDepth) indexes.push_back(index);
 			return indexes;
+		}
+
+		// Of the existing files the extraction was allowed to replace, those that are gone.
+		std::string replacedAlready() const {
+			Strings gone;
+			for(const std::string& path : replaced.keys()) {
+				if(written.has(path)) gone.push_back(path);
+			}
+			if(gone.empty()) return "";
+			return "; " + quantity::of(gone.size(), "existing file is", "existing files are") + " replaced already: "
+				+ briefList::ofPaths(gone);
+		}
+
+		std::string unsetModes(const std::string& before) const {
+			if(withoutMode.empty()) return "";
+			return before + "could not set the mode of " + briefList::ofPaths(withoutMode);
 		}
 
 		void report(long long limit) const {
@@ -280,11 +366,13 @@ namespace {
 				ftReport::file(path);
 			}
 			const long long more = static_cast<long long>(written.size()) - limit;
-			if(more > 0) ftReport::note(std::to_string(more) + " more written; pass limit to list them");
+			if(more > 0) {
+				ftReport::note(std::to_string(more) + " more written; action=\"list\" with limit="
+					+ std::to_string(entries.size()) + " shows every name");
+			}
 			if(!ownerNotes.empty()) ftReport::note(briefList::of(ownerNotes));
 			if(!withoutTime.empty()) ftReport::note("could not set the time of " + briefList::ofPaths(withoutTime));
-			if(foldersWithoutMode.empty()) return;
-			ftReport::note("could not set the mode of " + briefList::ofPaths(foldersWithoutMode));
+			if(!withoutMode.empty()) ftReport::note(unsetModes(""));
 		}
 	};
 }

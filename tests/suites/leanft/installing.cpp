@@ -335,6 +335,53 @@ namespace {
 			&& off.hasAll({"off: check", "take it out by hand: " + shared}), off.said);
 	}
 
+	void aProgramHandedTheCheck(testCase& test) {
+		const leanftHome leanft(test);
+		const std::string command = "/my/wrapper.sh " + leanft.program() + " hook autoCheck tests.php";
+		leanft.write(checksIn({command}).plain());
+		const auto on = leanft.run({"on", "check"});
+		test.check("on leaves a wrapper of the owner's and shows it", on.exit == 0 && leanft.settings() == checksIn({command})
+			&& on.hasAll({"check is on in a command of yours", command}), on.said);
+		const auto off = leanft.run({"off"});
+		test.check("so does off", off.exit == 1 && leanft.settings() == checksIn({command})
+			&& off.hasAll({"take it out by hand: " + command}), off.said);
+	}
+
+	void aPlainHookRenewedBesideASharedOne(testCase& test) {
+		const leanftHome leanft(test);
+		const std::string shared = leanft.program() + " hook autoCheck tests.php; /my/work.sh";
+		leanft.write(checksIn({"/gone/leanft hook autoCheck tests.php", shared}).plain());
+		const auto on = leanft.run({"on", "check", "--check", "npm test"});
+		const std::string settings = leanft.settingsText();
+		test.check("on renews the plain one with the new check, and keeps the other", on.exit == 0
+			&& !text::contains(settings, "/gone/") && text::contains(settings, "autoCheck 'npm test'")
+			&& text::contains(settings, shared), settings);
+		test.check("it tells of both", on.hasAll({"check: npm test", "--check was not applied to it: " + shared}), on.said);
+		test.same("and the check is kept", leanft.record()["check"], "npm test");
+		const auto status = leanft.run({"status", "check"});
+		test.check("status shows both", status.hasAll({"npm test", "in a command of yours: " + shared})
+			&& !status.hasAll({"is not there"}), status.said);
+	}
+
+	// As the first version left it, whose record names no program.
+	void anOlderRecordOfAnotherLeanft(testCase& test) {
+		const leanftHome leanft(test);
+		test.write("own/leanft", "#!/bin/sh\n", 0755);
+		leanft.run({"on"});
+		Json record = leanft.record();
+		record.fields().erase("program");
+		test.write("home/.claude/leanft.json", record.plain());
+		const Json settings = leanft.settings();
+		const std::string agent = leanft.agent();
+		auto off = leanft.run({"off", "--calling", test.pathOf("own/leanft")});
+		test.check("the hooks tell whose it is, and all of it stays", off.exit == 0 && leanft.settings() == settings
+			&& leanft.record() == record && leanft.agent() == agent
+			&& off.hasAll({"as another program did that: " + leanft.program()}), off.said);
+		off = leanft.run({"off", "--calling", leanft.program()});
+		test.check("its own program takes it out", off.exit == 0 && leanft.settings() == Json::object()
+			&& leanft.record().isNull() && leanft.agent().empty(), off.said);
+	}
+
 	void anotherLeanft(testCase& test) {
 		const leanftHome leanft(test);
 		const std::string own = test.pathOf("own/leanft");
@@ -502,6 +549,9 @@ namespace {
 		{"a hook in a command of the owner", aHookInACommandOfTheOwner},
 		{"a check for a command of the owner", aCheckForACommandOfTheOwner}, {"a check that is gone", aCheckThatIsGone},
 		{"a plain hook and a shared one", aPlainHookAndASharedOne}, {"another leanft", anotherLeanft},
+		{"a program handed the check", aProgramHandedTheCheck},
+		{"a plain hook renewed beside a shared one", aPlainHookRenewedBesideASharedOne},
+		{"an older record of another leanft", anOlderRecordOfAnotherLeanft},
 		{"older installations", olderInstallations}, {"broken settings", brokenSettings},
 		{"a record that cannot be read", aRecordThatCannotBeRead}, {"rules in the agent's file", rulesInTheAgentsFile},
 		{"started through a link", startedThroughALink}, {"a moved folder", aFolderClaudeCodeWasMovedTo}});

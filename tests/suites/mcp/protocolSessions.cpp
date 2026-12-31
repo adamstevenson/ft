@@ -90,25 +90,34 @@ namespace {
 		std::vector<Json> replies;
 		for(const std::string& line : answered.lines) replies.push_back(Json::parse(line).value);
 		const bool isAllJson = std::none_of(replies.begin(), replies.end(), [](const Json& reply) { return reply.isNull(); });
-		const Json ids = idsOf(replies);
+		// A call is answered when it is ready, so its reply may come after those to the lines behind it.
+		const auto replyTo = [&replies](const Json& id) {
+			for(const Json& reply : replies) {
+				if(reply.has("id") && reply["id"] == id) return reply;
+			}
+			return Json();
+		};
+		const std::vector<Json> asked = {1, 2, 3, 4, 5, nullptr};
+		const bool areAllAnswered = std::all_of(asked.begin(), asked.end(),
+			[&replyTo](const Json& id) { return !replyTo(id).isNull(); });
 		test.check("stdio exits cleanly when stdin closes", answered.exit == 0, answered.errors);
 		test.check("stdio stdout carries only JSON-RPC lines", isAllJson, text::join(" | ", answered.lines));
-		test.same("stdio answers each request in order; a notification or blank line gets nothing", ids,
-			Json::list({1, 2, 3, 4, 5, nullptr}));
-		const Json started = answered.message(0)["result"];
+		test.check("stdio answers each request once; a notification or blank line gets nothing",
+			areAllAnswered && replies.size() == asked.size(), idsOf(replies).plain());
+		const Json started = replyTo(1)["result"];
 		test.check("stdio initialize answers as ftmcp in the requested protocol",
 			started["protocolVersion"] == "2025-06-18" && started["serverInfo"]["name"] == "ftmcp", started.plain());
 		test.check("stdio initialize carries the same instructions",
 			text::contains(started["instructions"].text(), "ONE ToolSearch"));
-		const Strings names = namesOf(answered.message(1)["result"]["tools"]);
+		const Strings names = namesOf(replyTo(2)["result"]["tools"]);
 		const Strings namesElsewhere = namesOf(converse({{"tools/list"}})[1]["result"]["tools"]);
 		test.check("every session is served the same tools in the same order", !names.empty() && names == namesElsewhere,
 			text::join(",", names));
-		const mcpClient::reply writing = answered.reply(2);
+		const mcpClient::reply writing = mcpSuite::toolReply(replyTo(3));
 		test.check("stdio ft_write writes the file", !writing.isError && test.read("s.txt") == "over stdio\n", writing.text);
-		test.check("stdio ping answers", !answered.message(3)["result"].isNull());
-		test.same("stdio unknown method is a method-not-found error", answered.message(4)["error"]["code"], -32601);
-		test.same("stdio unparseable line is a parse error", answered.message(5)["error"]["code"], -32700);
+		test.check("stdio ping answers", !replyTo(4)["result"].isNull());
+		test.same("stdio unknown method is a method-not-found error", replyTo(5)["error"]["code"], -32601);
+		test.same("stdio unparseable line is a parse error", replyTo(nullptr)["error"]["code"], -32700);
 	}
 
 	Json versionFor(const Json& asked) {

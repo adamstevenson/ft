@@ -25,8 +25,8 @@ public:
 
 	// A command at such a place, as settings.json and the head of an agent's file have it.
 	static Json entryOf(const hookPlace& place, const std::string& command);
-	// Any other command that only runs one of the known ones gives way to this one. Where one does more than that, the
-	// hook runs already, and nothing changes.
+	// Any other command that only runs one of the known ones gives way to this one. Without such a command, one that does
+	// more than that runs the hook already, and nothing changes.
 	void putHook(const hookPlace& place, const std::string& command, const Strings& known);
 	void takeHook(const std::string& event, const Strings& known);
 	// The command of the first such hook, '' for none.

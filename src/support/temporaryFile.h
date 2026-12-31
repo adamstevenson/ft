@@ -4,7 +4,7 @@
 #include <string>
 
 // A file this process made and must not leave behind: it is removed with this object, and when SIGTERM, SIGINT or
-// SIGHUP ends the process.
+// SIGHUP ends the process. Several threads may make such files at once.
 class temporaryFile {
 public:
 	// A new empty file named prefix plus six characters; path() is '' when it cannot be made, the reason in
@@ -22,8 +22,8 @@ public:
 
 	// Removes every file of this process, before another program takes its place.
 	static void removeAll();
-	// Removes them, then ends the process by the signal.
-	static void removeAllAndEnd(int signal);
+	// Removes them, then ends the process by the signal. A handler may call it, as it takes no mutex.
+	[[noreturn]] static void removeAllAndEnd(int signal);
 
 private:
 	struct plannedPath {

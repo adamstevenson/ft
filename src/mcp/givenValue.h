@@ -8,13 +8,16 @@
 namespace givenValue {
 	// A list or an object.
 	bool isGroup(const Json& value);
-	// A field's text, '' for one not given. A list or object there is refused.
+	// "content must be text, not true", for a boolean where a text belongs: read as 1 or '' it would be written, run or
+	// matched as something nobody gave.
+	std::string booleanRefusal(const std::string& name, const Json& value);
+	// A field's text, '' for one not given; a number with all its digits. A list, object or boolean there is refused.
 	std::string text(const Json& arguments, const std::string& name);
 	// The folder a call names as its base, less a trailing slash; '' for none.
 	std::string base(const Json& arguments);
 	// The values of a list or object; any other value but null is a list of itself.
 	Json::List list(const Json& value);
-	// The texts of a field that lists them or is one. A list or object among them is refused.
+	// The texts of a field that lists them or is one. A list, object or boolean among them is refused.
 	Strings texts(const Json& arguments, const std::string& name);
 	// The same of a value that is only looked at: whatever is no text in it reads as ''.
 	Strings texts(const Json& value);

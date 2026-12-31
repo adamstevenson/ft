@@ -130,6 +130,27 @@ namespace {
 		return digits;
 	}
 
+	// "8:0:27:ab" and "8 0 27 ab": a byte below 16 may be written with one digit. Nothing for a text with a longer
+	// group, as its digits are pairs wherever they are parted.
+	std::optional<std::string> paddedGroups(std::string_view text) {
+		std::string digits;
+		std::size_t groups = 0;
+		skip(text, SEPARATORS);
+		for(; !text.empty(); groups++) {
+			const std::size_t width = text::leadingRun(text, "0123456789abcdefABCDEF");
+			if(width == 0 || width > 2) return std::nullopt;
+			if(width == 1) digits += '0';
+			digits += text.substr(0, width);
+			text.remove_prefix(width);
+			const std::string marks = without(text.substr(0, text::leadingRun(text, SEPARATORS)), "{}[]() \t\n\v\f\r");
+			// Between two marks a group is missing.
+			if(marks.size() > 1) return std::nullopt;
+			skip(text, SEPARATORS);
+		}
+		if(groups < 2) return std::nullopt;
+		return digits;
+	}
+
 	std::optional<std::string> hexBytes(const std::string& text) {
 		const std::optional<hexDump::content> dump = hexDump::readFrom(text);
 		if(dump) return bytesOf(dump->digits, dump->width, dump->radix);
@@ -141,19 +162,50 @@ namespace {
 		if(regex::matches("~0[xX]|\\\\x~", text)) {
 			digits = prefixedDigits(text);
 		} else {
-			digits = without(text, SEPARATORS);
+			digits = paddedGroups(text);
+			if(!digits) digits = without(text, SEPARATORS);
 		}
 		if(!digits || !text::isHexDigits(*digits) || digits->size() % 2 != 0) return std::nullopt;
 		return bytesOf(*digits, 2, 16);
 	}
 
 	bool isHex(const std::string& text) {
-		return isHexPairs(text) || isPrefixedHex(text) || isOneHexNumber(text) || hexDump::readFrom(text).has_value();
+		if(isHexPairs(text)) return !hexDump::isOfOd(text);
+		return isPrefixedHex(text) || isOneHexNumber(text) || hexDump::readFrom(text).has_value();
+	}
+
+	// Several groups of seven digits are characters of ASCII without their first bit, not bytes parted anywhere.
+	bool isInSevens(std::string_view text) {
+		constexpr std::size_t SEVEN = 7;
+		std::size_t groups = 0;
+		skip(text, SEPARATORS);
+		for(; !text.empty(); groups++) {
+			if(text::leadingRun(text, "01") != SEVEN) return false;
+			text.remove_prefix(SEVEN);
+			skip(text, SEPARATORS);
+		}
+		return groups > 1;
+	}
+
+	// The digits of a number behind 0b, as whole bytes: "110" is 00000110. Several groups are no number to fill up.
+	std::string filledNumber(std::string_view text) {
+		const std::string digits = without(text, std::string(SEPARATORS) + "_");
+		if(digits.empty() || without(text::trimmed(text, SEPARATORS), "_") != digits) return digits;
+		return text::padLeft(digits, 8, '0');
 	}
 
 	std::optional<std::string> binaryBytes(const std::string& text) {
-		const std::string digits = without(text::replace("0b", "", text), std::string(SEPARATORS) + "_");
-		if(digits.empty() || digits.size() % 8 != 0 || digits.find_first_not_of("01") != text::npos) return std::nullopt;
+		if(isInSevens(text)) return std::nullopt;
+		const Strings numbers = text::split("0b", text);
+		// What stands before the first 0b.
+		std::string digits = without(numbers[0], std::string(SEPARATORS) + "_");
+		if(digits.size() % 8 != 0) return std::nullopt;
+		for(std::size_t at = 1; at < numbers.size(); at++) {
+			const std::string number = filledNumber(numbers[at]);
+			if(number.empty() || number.size() % 8 != 0) return std::nullopt;
+			digits += number;
+		}
+		if(digits.empty() || digits.find_first_not_of("01") != text::npos) return std::nullopt;
 		return bytesOf(digits, 8, 2);
 	}
 

@@ -116,17 +116,38 @@ namespace {
 		return std::ranges::lexicographical_compare(numbersIn(first), numbersIn(second), isLower);
 	}
 
-	Strings wantedPaths(const Json& arguments) {
-		Strings paths;
+	std::string placeIn(const std::string& list, std::size_t index) {
+		return list + "[" + std::to_string(index) + "]";
+	}
+
+	// The read once for each of the files its entry of the call names, which are told apart when they are several.
+	std::vector<labelledRead> readsOfEntry(const labelledRead& entry, const Strings& paths, const std::string& shownBase) {
+		std::vector<labelledRead> reads;
+		for(const std::string& path : paths) {
+			std::string label = entry.label;
+			if(paths.size() > 1) label += ": " + shownPath::from(shownBase, path);
+			reads.push_back({label, entry.read.with(Json::object({{"file", path}}))});
+		}
+		return reads;
+	}
+
+	// The read of each file that files names, each file once: one named by itself may be matched by a glob too.
+	std::vector<labelledRead> wantedReads(const Json& arguments, const Json& read, const std::string& shownBase) {
+		std::vector<labelledRead> reads;
+		std::unordered_set<std::string> named;
 		std::size_t index = 0;
 		for(const Json& given : arguments["files"].items()) {
-			const std::string label = "files[" + std::to_string(index++) + "]";
+			const std::string label = placeIn("files", index++);
+			Strings paths;
 			for(const Json& file : givenValue::list(ftCall::separated(given, arguments["base"]))) {
 				if(!file.isText() || file.text().empty()) fail(label + " must be a non-empty path");
 				givenValue::append(paths, filesNamed(ftCall::resolvedPath(file, arguments["base"], label)));
 			}
+			for(const labelledRead& wanted : readsOfEntry({label, read}, paths, shownBase)) {
+				if(named.insert(wanted.read["file"].text()).second) reads.push_back(wanted);
+			}
 		}
-		return paths;
+		return reads;
 	}
 
 	// The part of one file the call asked for, or its map. hex is no part of a file: it applies to every read.
@@ -147,9 +168,17 @@ namespace {
 		return path;
 	}
 
+	// What the call names a path beside reads by: "file", or its place in files.
+	std::string labelBesideReads(const Json& path, const Json& given) {
+		if(path == given["file"]) return "file";
+		const Json::List files = givenValue::list(given["files"]);
+		const auto found = std::ranges::find(files, path);
+		return placeIn("files", static_cast<std::size_t>(found - files.begin()));
+	}
+
 	// file or files given beside reads, each as one read with the range the call gave; without one, a file that reads
 	// names is read there alone. A range with no file to apply to is refused, since no read would use it.
-	Json::List readsOfFiles(const Json& arguments, const Json::List& given) {
+	std::vector<labelledRead> readsOfFiles(const Json& arguments, const Json& given, const Json::List& listed) {
 		const Json range = rangeIn(arguments);
 		Json::List paths = arguments["files"].items();
 		if(!arguments["file"].isNull()) paths = {arguments["file"]};
@@ -160,40 +189,48 @@ namespace {
 		if(range.size() == 0) {
 			std::erase_if(paths, [&](const Json& path) {
 				const std::string named = resolvedFile(path, Json(), base);
-				return std::ranges::any_of(given, [&](const Json& read) {
+				return std::ranges::any_of(listed, [&](const Json& read) {
 					return resolvedFile(read["file"], read["base"], base) == named;
 				});
 			});
 		}
-		Json::List reads;
-		for(const Json& path : paths) reads.push_back(range.with(Json::object({{"file", path}})));
+		std::vector<labelledRead> reads;
+		for(const Json& path : paths) {
+			reads.push_back({labelBesideReads(path, given), range.with(Json::object({{"file", path}}))});
+		}
 		return reads;
 	}
 
 	// Each read of a glob as one read a file it matches.
-	Json::List withGlobsRead(const Json::List& reads, const Json& base) {
-		Json::List expanded;
-		for(const Json& read : reads) {
-			const std::string path = resolvedFile(read["file"], read["base"], base);
+	std::vector<labelledRead> withGlobsRead(const std::vector<labelledRead>& reads, const Json& base,
+		const std::string& shownBase) {
+		std::vector<labelledRead> expanded;
+		for(const labelledRead& entry : reads) {
+			const std::string path = resolvedFile(entry.read["file"], entry.read["base"], base);
 			if(path.empty() || !isGlob(path)) {
-				expanded.push_back(read);
+				expanded.push_back(entry);
 				continue;
 			}
-			for(const std::string& file : filesNamed(path)) expanded.push_back(read.with(Json::object({{"file", file}})));
+			const std::vector<labelledRead> matched = readsOfEntry(entry, filesNamed(path), shownBase);
+			expanded.insert(expanded.end(), matched.begin(), matched.end());
 		}
 		return expanded;
 	}
 
-	Json::List readsIn(const Json& arguments) {
-		Json given = pastedJson::orDecoded(arguments["reads"]);
-		if(!std::as_const(given)["file"].isNull()) given = Json::list({given});
-		if(!givenValue::isGroup(given) || given.size() == 0) {
+	// The reads of a call, each labelled by the entry it was given as, whatever is read before it. given are the
+	// arguments as they came, before file and files were made one list.
+	std::vector<labelledRead> readsIn(const Json& arguments, const Json& given, const std::string& shownBase) {
+		Json entries = pastedJson::orDecoded(arguments["reads"]);
+		if(!std::as_const(entries)["file"].isNull()) entries = Json::list({entries});
+		if(!givenValue::isGroup(entries) || entries.size() == 0) {
 			fail("reads must be a non-empty list of {file, start/end | around | from/to | map}");
 		}
-		const Json::List listed = givenValue::list(given);
-		Json::List reads = readsOfFiles(arguments, listed);
-		reads.insert(reads.end(), listed.begin(), listed.end());
-		return withGlobsRead(reads, arguments["base"]);
+		const Json::List listed = givenValue::list(entries);
+		std::vector<labelledRead> reads = readsOfFiles(arguments, given, listed);
+		for(std::size_t index = 0; index < listed.size(); index++) {
+			reads.push_back({placeIn("reads", index), listed[index]});
+		}
+		return withGlobsRead(reads, arguments["base"], shownBase);
 	}
 
 	// A misspelled key left out would answer with another part of the file than the one asked for.
@@ -220,10 +257,10 @@ namespace {
 	}
 
 	// The files the reads name, resolved; a read whose path cannot be resolved reports itself when it runs.
-	Strings filesOfReads(const Json::List& reads, const Json& arguments, const Json& parameters) {
+	Strings filesOfReads(const std::vector<labelledRead>& reads, const Json& arguments, const Json& parameters) {
 		Strings paths;
-		for(const Json& read : reads) {
-			failureOf([&]() { paths.push_back(wantedPath(readArguments(read, arguments, parameters, "reads"))); });
+		for(const auto& [label, read] : reads) {
+			failureOf([&]() { paths.push_back(wantedPath(readArguments(read, arguments, parameters, label))); });
 		}
 		return paths;
 	}
@@ -265,18 +302,39 @@ namespace {
 		return count;
 	}
 
+	// Whether a note is about the log a file belongs to and its rotations (rotatedSiblings::shownWords() and
+	// earliestErrorWords()), and so says the same of each file of that log.
+	bool isAboutLog(const std::string& note) {
+		return regex::matches("~^oldest first: .*; the earliest ERROR in these \\d+ files is "
+			"|^.* also holds .*, older rotations of .* not shown; ~", note);
+	}
+
+	// The reads with each note that an earlier one gives too led by its file, as it will be shown: replyBudget counts
+	// notes in the same words once.
+	std::vector<ftResult> withNotesToldApart(std::vector<ftResult> parts) {
+		const std::string mapped = mapNote();
+		std::unordered_set<std::string> said;
+		for(ftResult& part : parts) {
+			for(std::string& note : part.notes) {
+				if(said.insert(note).second || note == mapped || isAboutLog(note)) continue;
+				note = part.source + ": " + note;
+			}
+		}
+		return parts;
+	}
+
 	// Several reads as one result under the verdict.
 	ftResult joinedReads(const std::string& verdict, std::vector<ftResult> parts, const std::string& delimiter) {
-		// The map advisory is about the kind of read, not about a file, so it is said once, last; any other note
-		// two reads give alike (the rotations of one log) is said once, with the first read. That a read was cut is said
-		// of each.
+		// The map advisory is about the kind of read, not about a file, so it is said once, last; a note on the log that
+		// two reads belong to is said once, with the first read. Any other is about one file and is said of each, as a
+		// file without it would look free of what the note tells.
 		const std::string mapped = mapNote();
 		bool isMapped = false;
 		std::unordered_set<std::string> said;
 		for(ftResult& part : parts) {
 			isMapped = isMapped || text::isOneOf(mapped, part.notes);
 			std::erase_if(part.notes, [&](const std::string& note) {
-				return note == mapped || (said.contains(note) && !replyBudget::isCutNote(note));
+				return note == mapped || (said.contains(note) && isAboutLog(note));
 			});
 			said.insert(part.notes.begin(), part.notes.end());
 		}
@@ -348,64 +406,62 @@ std::string shownConfigs::otherVersionOf(const std::string& path) const {
 }
 
 ftResult showTool::run(const Json& given) {
-	shownBase = ftCall::shownBase(given["base"]);
-	takeCallFiles({});
+	oneCall call;
+	call.shownBase = ftCall::shownBase(given["base"]);
 	Json arguments = withFileInFiles(given);
-	if(!arguments["reads"].isNull()) return readReads(arguments);
+	if(!arguments["reads"].isNull()) return readReads(call, arguments, given);
 	arguments = withGlobInFiles(arguments);
-	if(!arguments["files"].isNull()) return readFiles(arguments);
-	return readOne(arguments);
+	if(!arguments["files"].isNull()) return readFiles(call, arguments);
+	return readOne(call, arguments);
 }
 
-void showTool::takeCallFiles(const Strings& paths) {
-	callFiles = paths;
-	callLogs.clear();
-	for(const std::string& path : paths) callLogs[logOf(path)].push_back(path);
+void showTool::oneCall::take(const Strings& paths) {
+	files = paths;
+	logs.clear();
+	for(const std::string& path : paths) logs[logOf(path)].push_back(path);
 }
 
 // A range, block or span given beside files applies to each file, as head -n 5 a b does.
-ftResult showTool::readFiles(const Json& arguments) {
-	takeCallFiles(wantedPaths(arguments));
+ftResult showTool::readFiles(oneCall& call, const Json& arguments) {
 	Json one = Json::object();
 	for(const std::string& key : readKeys(parameters)) {
 		if(!arguments[key].isNull()) one[key] = arguments[key];
 	}
-	Json::List reads;
-	for(const std::string& path : callFiles) {
-		one["file"] = path;
-		reads.push_back(one);
-	}
-	return readEach("files", reads, arguments, "\n\n");
+	const std::vector<labelledRead> reads = wantedReads(arguments, one, call.shownBase);
+	Strings paths;
+	for(const labelledRead& wanted : reads) paths.push_back(wanted.read["file"].text());
+	call.take(paths);
+	return readEach(call, reads, arguments, "\n\n");
 }
 
-ftResult showTool::readReads(const Json& arguments) {
-	const Json::List reads = readsIn(arguments);
-	takeCallFiles(filesOfReads(reads, arguments, parameters));
-	return readEach("reads", reads, arguments, std::string("\n") + READ_DELIMITER + "\n");
+ftResult showTool::readReads(oneCall& call, const Json& arguments, const Json& given) {
+	const std::vector<labelledRead> reads = readsIn(arguments, given, call.shownBase);
+	call.take(filesOfReads(reads, arguments, parameters));
+	return readEach(call, reads, arguments, std::string("\n") + READ_DELIMITER + "\n");
 }
 
 // A read that fails (a file missing or binary) reports in its place and the others still print; the call
 // fails only when every read does.
-ftResult showTool::readEach(const std::string& list, const Json::List& reads, const Json& arguments,
+ftResult showTool::readEach(const oneCall& call, const std::vector<labelledRead>& reads, const Json& arguments,
 	const std::string& delimiter) {
 	std::vector<ftResult> parts;
 	std::vector<bool> areWhole;
 	Strings failures;
-	for(const Json& read : reads) {
-		const std::string label = list + "[" + std::to_string(parts.size()) + "]";
+	for(const labelledRead& entry : reads) {
+		const std::string& label = entry.label;
 		ftResult part;
 		const std::optional<ftError> failure = failureOf([&]() {
-			part = readOne(readArguments(read, arguments, parameters, label));
+			part = readOne(call, readArguments(entry.read, arguments, parameters, label));
 		});
 		if(failure) {
 			failures.push_back(label + ": " + failure->message);
 			part.verdict = failures.back();
 		}
 		parts.push_back(part);
-		areWhole.push_back(isWholeRead(read));
+		areWhole.push_back(isWholeRead(entry.read));
 	}
 	if(failures.size() == parts.size()) fail(text::join("\n", failures));
-	const Strings sameNamed = sameNamedNotes();
+	const Strings sameNamed = call.sameNamedNotes();
 	if(parts.size() == 1) {
 		givenValue::append(parts[0].notes, sameNamed);
 		return parts[0];
@@ -415,7 +471,7 @@ ftResult showTool::readEach(const std::string& list, const Json::List& reads, co
 	givenValue::append(result.notes, sameNamed);
 	result.within = [parts, areWhole, sameNamed, delimiter, verdict](std::size_t bytes) {
 		const std::size_t room = bytes - std::min(bytes, text::join("\n", sameNamed).size());
-		const std::size_t count = replyBudget::countFitting(parts, room, JOINING_BYTES);
+		const std::size_t count = replyBudget::countFitting(withNotesToldApart(parts), room, JOINING_BYTES);
 		const std::size_t left = room - std::min(room, count * JOINING_BYTES);
 		ftResult shorter = joinedReads(verdict, fittedReads(parts, areWhole, count, left), delimiter);
 		givenValue::append(shorter.notes, sameNamed);
@@ -426,31 +482,30 @@ ftResult showTool::readEach(const std::string& list, const Json::List& reads, co
 }
 
 // One read of one file: its map, a range, a block or a span, a hex dump, or the whole file.
-ftResult showTool::readOne(const Json& arguments) {
+ftResult showTool::readOne(const oneCall& call, const Json& arguments) {
 	const std::string path = wantedPath(arguments);
 	ftResult result;
 	if(arguments["map"].truthy()) {
-		result = mapOf(path);
+		result = mapOf(call, path);
 	} else {
 		if(isGlob(path)) refuseGlob(path);
-		result = readPart(readCommand(arguments, path));
-		result.source = shownPathOf(path);
-		noteOtherVersion(result, path);
-		configs.remember(path);
-		result.within = [read = shortenedRead(shownBase, path, arguments, result)](std::size_t bytes) {
+		result = readPart(call, readCommand(call, arguments, path));
+		result.source = call.shownPathOf(path);
+		noteOtherVersion(call, result, path);
+		result.within = [read = shortenedRead(call.shownBase, path, arguments, result)](std::size_t bytes) {
 			return read.within(bytes);
 		};
 	}
-	result.source = shownPathOf(path);
+	result.source = call.shownPathOf(path);
 	return result;
 }
 
 // One file's map: the outline's verdict, the facts ft show prints above a read (line endings, line count, indent
 // regions), then the declarations with their line numbers, and the first time a note naming how to get the content. Its
 // data is the outline's.
-ftResult showTool::mapOf(const std::string& path) {
-	const std::string facts = readPart({"show", "--facts", path, "1", "1"}).body;
-	ftResult outline = ftCall::recorded(shownBase, {"outline", path});
+ftResult showTool::mapOf(const oneCall& call, const std::string& path) {
+	const std::string facts = readPart(call, {"show", "--facts", path, "1", "1"}).body;
+	ftResult outline = ftCall::recorded(call.shownBase, {"outline", path});
 	ftCall::requireAnswer(outline);
 	if(outline.noResult) {
 		const std::string sentence = outline.verdict;
@@ -458,32 +513,33 @@ ftResult showTool::mapOf(const std::string& path) {
 		outline.verdict = sentence;
 	}
 	outline.body = facts.substr(0, facts.find("\n\n")) + "\n" + outline.body;
+	const std::lock_guard<std::mutex> lock(guard);
 	if(!isMapNoteGiven) outline.notes.push_back(mapNote());
 	isMapNoteGiven = true;
 	return outline;
 }
 
-ftResult showTool::readPart(const Strings& command) const {
-	ftResult result = ftCall::recorded(shownBase, command);
+ftResult showTool::readPart(const oneCall& call, const Strings& command) const {
+	ftResult result = ftCall::recorded(call.shownBase, command);
 	ftCall::nameParameters(result, parameters);
 	ftCall::requireAnswer(result);
 	return result;
 }
 
-Strings showTool::readCommand(const Json& arguments, const std::string& path) const {
+Strings showTool::readCommand(const oneCall& call, const Json& arguments, const std::string& path) {
 	Strings command = {"show"};
 	for(const char* pattern : {"around", "from", "to"}) addPattern(command, pattern, arguments);
 	addNumber(command, "--last", arguments["last"]);
 	if(!arguments["bytes"].text().empty()) givenValue::append(command, {"--bytes", arguments["bytes"].text()});
 	if(arguments["hex"].truthy()) command.push_back("--hex");
 	addNumber(command, "--clip", arguments["clip"]);
-	const auto log = callLogs.find(logOf(path));
-	if(log != callLogs.end()) {
+	const auto log = call.logs.find(logOf(path));
+	if(log != call.logs.end()) {
 		Strings others = log->second;
 		std::erase(others, path);
 		addPaths(command, "--listed", others);
 	}
-	addPaths(command, "--shown", configs.sameNamed(path));
+	addPaths(command, "--shown", configsNamedLike(path));
 	command.push_back(path);
 	// ft reads a lone number as the START line, so end with no start reads from line 1, as head -n does.
 	const Json& start = arguments["start"];
@@ -493,19 +549,24 @@ Strings showTool::readCommand(const Json& arguments, const std::string& path) co
 	return command;
 }
 
+Strings showTool::configsNamedLike(const std::string& path) {
+	const std::lock_guard<std::mutex> lock(guard);
+	return configs.sameNamed(path);
+}
+
 // Files of one name read in one call get a note naming the ft_diff call that compares two of them, because
 // comparing them by eye mistakes a change of layout or key order for a change of settings. So do two versions of one
 // settings file: Haiku 5.5 read pricing.v1.json and pricing.v2.json together and missed the key only one of them has.
 // Those are compared from the lower number to the higher, so that a change reads as it happened.
-Strings showTool::sameNamedNotes() const {
+Strings showTool::oneCall::sameNamedNotes() const {
 	if(toolMentions::isHidden("diff")) return {};
 	Strings notes;
 	orderedMap<std::string, Strings> byName;
-	for(const std::string& path : givenValue::distinct(callFiles)) byName[sharedNameOf(path)].push_back(path);
+	for(const std::string& path : givenValue::distinct(files)) byName[sharedNameOf(path)].push_back(path);
 	for(const auto& [shared, paths] : byName) {
 		if(paths.size() < 2) continue;
-		std::string named = "named " + files::nameOf(paths[0]);
-		if(files::nameOf(paths[0]) != files::nameOf(paths[1])) named = "named alike but for a number";
+		std::string named = "named " + ::files::nameOf(paths[0]);
+		if(::files::nameOf(paths[0]) != ::files::nameOf(paths[1])) named = "named alike but for a number";
 		std::string how = "line by line";
 		if(settingsDrift::namesConfig(paths[0])) how = "key by key";
 		notes.push_back(std::to_string(paths.size()) + " files " + named + "; " + diffCall(paths[1], paths[0])
@@ -514,21 +575,30 @@ Strings showTool::sameNamedNotes() const {
 	return notes;
 }
 
-void showTool::noteOtherVersion(ftResult& result, const std::string& path) {
-	if(!settingsDrift::namesConfig(path) || toolMentions::isHidden("diff")) return;
+void showTool::noteOtherVersion(const oneCall& call, ftResult& result, const std::string& path) {
+	if(!settingsDrift::namesConfig(path)) return;
+	const std::string other = otherVersionToNote(call, path);
+	if(other.empty() || toolMentions::isHidden("diff")) return;
+	result.notes.push_back(call.shownPathOf(other) + ", read before, is named alike but for a number; "
+		+ call.diffCall(path, other) + " compares the two key by key, not by eye");
+}
+
+// It looks and remembers in one step, so of two versions read by two calls at once the later one sees the other.
+std::string showTool::otherVersionToNote(const oneCall& call, const std::string& path) {
+	const std::lock_guard<std::mutex> lock(guard);
 	const std::string other = configs.otherVersionOf(path);
+	configs.remember(path);
 	// Files of one call are told of together, by sameNamedNotes().
-	if(other.empty() || text::isOneOf(other, callFiles) || !versionsNoted.insert({other, path}).second) return;
-	result.notes.push_back(shownPathOf(other) + ", read before, is named alike but for a number; " + diffCall(path, other)
-		+ " compares the two key by key, not by eye");
+	if(other.empty() || text::isOneOf(other, call.files) || !versionsNoted.insert({other, path}).second) return "";
+	return other;
 }
 
 // Of two versions the lower is the one compared against.
-std::string showTool::diffCall(std::string file, std::string against) const {
-	if(files::nameOf(file) != files::nameOf(against) && isLowerVersion(against, file)) std::swap(file, against);
+std::string showTool::oneCall::diffCall(std::string file, std::string against) const {
+	if(::files::nameOf(file) != ::files::nameOf(against) && isLowerVersion(against, file)) std::swap(file, against);
 	return "ft_diff file=" + shownPathOf(file) + " against=" + shownPathOf(against);
 }
 
-std::string showTool::shownPathOf(const std::string& path) const {
+std::string showTool::oneCall::shownPathOf(const std::string& path) const {
 	return shownPath::from(shownBase, path);
 }

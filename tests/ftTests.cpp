@@ -123,11 +123,14 @@ namespace {
 	// The whole life of a test's process.
 	[[noreturn]] void live(const testGroup::member& member, const std::string& root) {
 		::prctl(PR_SET_PDEATHSIG, SIGKILL);
-		::setpgid(0, 0);
+		// The session of whoever runs the tests is none of their business: ft would take its leader, which may be a
+		// process above a sandbox, for the top of the test's session. The test leads its process group as well.
+		const bool leadsSession = ::setsid() >= 0;
 		// Whoever runs the tests may ignore them, as a script does for what it starts with &.
 		for(const int signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) std::signal(signal, SIG_DFL);
 		std::signal(SIGPIPE, SIG_IGN);
 		testCase test(root, root + "/results");
+		if(!leadsSession) test.stop("cannot start a session of its own");
 		const std::optional<ftError> error = failureOf([&]() { member.test.work(test); });
 		if(error) test.stop(error->message);
 		test.reportPassed();

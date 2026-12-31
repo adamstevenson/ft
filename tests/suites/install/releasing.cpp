@@ -24,9 +24,9 @@ namespace {
 		commitAll(test, sources);
 		const programAnswer made = sources.make({"dist"});
 		test.same("make dist ends well", made.exit, 0);
-		const programAnswer names = programAnswer::of({"tar", "-tzf", sources.folder() + "/build/ft-1.0.0.tar.gz"});
+		const programAnswer names = programAnswer::of({"tar", "-tzf", sources.folder() + "/build/ft-1.0.1.tar.gz"});
 		test.check("the archive has the sources in a folder of their own, and no history",
-			names.says("ft-1.0.0/Makefile\n") && names.says("ft-1.0.0/src/programs/ft.cpp\n") && !names.says(".git/")
+			names.says("ft-1.0.1/Makefile\n") && names.says("ft-1.0.1/src/programs/ft.cpp\n") && !names.says(".git/")
 				&& !names.says("build"), names.all());
 
 		test.write("sources/.private-words", "yyjson\n");

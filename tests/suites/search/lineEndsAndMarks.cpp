@@ -45,7 +45,7 @@ namespace {
 		test.write("bom.txt", MARK + "foo\nbar\nfoot\n");
 		test.write("wide.txt", searchChecks::inUtf16("foo\nbar\n"));
 		test.same("^ stands behind a byte order mark", test.ft({"grep", "^foo", "bom.txt", "wide.txt"}).rows(),
-			"bom.txt:1:foo\nbom.txt:3:foot\nwide.txt:1:foo\n");
+			"bom.txt:1:foo  [2x pin @1]\nbom.txt:3:foot\nwide.txt:1:foo\n");
 		test.answers("also for a match of the whole line", test.ft({"grep", "-o", "^foo$", "bom.txt"}), 0, "1:foo\n");
 		test.same("a line that does not match is not one without a match", test.ft({"grep", "-v", "^foo", "bom.txt"}).rows(),
 			"2:bar\n");

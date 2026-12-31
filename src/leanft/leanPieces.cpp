@@ -175,14 +175,14 @@ namespace {
 		bool isOn(const leanInstallation& installation) const override { return !hookCommand(installation).empty(); }
 
 		std::string detail(const leanInstallation& installation) const override {
-			const std::string command = hookCommand(installation);
-			if(command.empty()) return "";
-			if(command == sharedCommand(installation)) {
-				return describedCheck(command, "change it by hand") + "; in a command of yours: " + command;
+			Strings details;
+			const std::string plain = plainCommand(installation);
+			if(!plain.empty()) details.push_back(describedPlain(plain));
+			const std::string shared = sharedCommand(installation);
+			if(!shared.empty()) {
+				details.push_back(describedCheck(shared, "change it by hand") + "; in a command of yours: " + shared);
 			}
-			const bool isOld = text::contains(command, known[1]);
-			if(isOld) return "a hook of an older leanft; leanft on " + ownName + " renews it";
-			return describedCheck(command, adviceToRenew(ownName));
+			return text::join("; also ", details);
 		}
 
 		void turnOn(leanInstallation& installation) const override {
@@ -196,6 +196,10 @@ namespace {
 			return installation.settings.hookCommand(event(), known);
 		}
 
+		std::string plainCommand(const leanInstallation& installation) const override {
+			return installation.settings.plainCommand(event(), known);
+		}
+
 		std::string sharedCommand(const leanInstallation& installation) const override {
 			return installation.settings.sharedCommand(event(), known);
 		}
@@ -205,6 +209,12 @@ namespace {
 		Maker make;
 		// The command of this program, then that of the PHP script it replaced.
 		Strings known;
+
+		std::string describedPlain(const std::string& command) const {
+			const bool isOld = text::contains(command, known[1]);
+			if(isOld) return "a hook of an older leanft; leanft on " + ownName + " renews it";
+			return describedCheck(command, adviceToRenew(ownName));
+		}
 
 		// How it is allowed to run stands in the command, and only matters to the hook that runs.
 		std::unique_ptr<hook> ownHook(const std::string& check) const {

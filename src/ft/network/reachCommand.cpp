@@ -47,6 +47,7 @@ namespace {
 		bool reached = false;
 		// The report of the name's lookup, '' for an address.
 		std::string lookup;
+		bool lookupTimedOut = false;
 		std::vector<addressAttempt> attempts;
 		std::string handshake;
 	};
@@ -54,13 +55,14 @@ namespace {
 	// A bare port with host given is host:port, so the ports a config lists are tested as they are piped.
 	networkTarget targetOf(std::string given, const flagValues& flags) {
 		if(flags.has("--host") && text::isDigits(given)) given = networkTarget::endpoint(flags.text("--host"), given);
-		const networkTarget target = networkTarget::parse(given, flags.text("--port"), 0);
+		const networkTarget target = networkTarget::parse(given, flags.text("--port"), 0,
+			networkTarget::portChoice::text);
 		if(target.port == 0) fail("give a port: host:port, port (--port), a bare port with host, or an http(s):// URL");
 		return target;
 	}
 
 	// An address needs no lookup; a name gets the addresses programs here would get. Until one is tried the probe's
-	// sentence is the one a name that does not resolve gets.
+	// sentence is the one a name without an address gets.
 	Strings resolve(const std::string& host, targetProbe& probe) {
 		if(networkTarget::isAddress(host)) return {host};
 		const systemResolver::lookedUp lookup = systemResolver::lookup(host);
@@ -69,6 +71,11 @@ namespace {
 		probe.sentence = "cannot reach " + probe.where + ": " + host
 			+ " does not resolve on this machine (getent ahosts found nothing in "
 			+ milliseconds + ")";
+		probe.lookupTimedOut = lookup.timedOut;
+		if(lookup.timedOut) {
+			probe.sentence = "cannot reach " + probe.where + ": the lookup got no answer within "
+				+ std::to_string(systemResolver::LONGEST_SECONDS) + " s";
+		}
 		return lookup.addresses;
 	}
 
@@ -224,11 +231,24 @@ namespace {
 	}
 
 	// Why a target was not reached, in the words its sentence uses: refused, timed out, no route, ... for its first
-	// failed address; a TCP connection whose TLS handshake failed; unresolved when it had no address.
+	// failed address; a TCP connection whose TLS handshake failed; a lookup that timed out; unresolved when it had no
+	// address.
 	std::string unreachedOutcome(const targetProbe& probe) {
 		if(probe.connected) return "TLS handshake failed";
+		if(probe.attempts.empty() && probe.lookupTimedOut) return "lookup timed out";
 		if(probe.attempts.empty()) return "unresolved";
 		return text::replace("-", " ", probe.attempts[0].attempt.outcome);
+	}
+
+	// Why no target was reached, a sentence each: one that took the connection failed at its handshake.
+	std::string noneReached(const std::vector<targetProbe>& probes) {
+		Strings sentences;
+		for(const targetProbe& probe : probes) {
+			std::string sentence = probe.sentence;
+			if(!probe.handshake.empty()) sentence += ", but the " + probe.handshake;
+			sentences.push_back(sentence);
+		}
+		return "reached none of " + std::to_string(probes.size()) + ": " + text::join("; ", sentences);
 	}
 
 	// "1 of 3 reached: 127.0.0.1:9001; refused (2): 127.0.0.1:9002, 127.0.0.1:9003", then each target's sentence, its
@@ -236,19 +256,16 @@ namespace {
 	// per-target lines alone has left one out.
 	int reportSeveral(const std::vector<targetProbe>& probes) {
 		Strings reached;
-		Strings sentences;
 		orderedMap<std::string, Strings> unreached;
 		for(const targetProbe& probe : probes) {
-			sentences.push_back(probe.sentence);
 			if(probe.reached) {
 				reached.push_back(probe.where);
 			} else {
 				unreached[unreachedOutcome(probe)].push_back(probe.where);
 			}
 		}
-		const std::string count = std::to_string(probes.size());
-		if(reached.empty()) return ftReport::noResult("reached none of " + count + ": " + text::join("; ", sentences));
-		std::string verdict = std::to_string(reached.size()) + " of " + count + " reached: "
+		if(reached.empty()) return ftReport::noResult(noneReached(probes));
+		std::string verdict = std::to_string(reached.size()) + " of " + std::to_string(probes.size()) + " reached: "
 			+ text::join(", ", reached);
 		for(const auto& [outcome, targets] : unreached) {
 			verdict += "; " + outcome + " (" + std::to_string(targets.size()) + "): " + text::join(", ", targets);

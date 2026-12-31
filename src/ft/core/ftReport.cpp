@@ -4,8 +4,6 @@
 #include "fail.h"
 #include "process.h"
 
-#include <algorithm>
-
 namespace {
 	ftReport::answer current;
 	bool isRecording = false;
@@ -218,8 +216,12 @@ Json ftReport::readRawRecord(std::string_view printed) {
 	if(lineEnd == text::npos) return Json();
 	Json record = Json::parse(printed.substr(0, lineEnd)).value;
 	if(!record.isObject()) return Json();
+	if(!record["output"].isInteger() || !record["data"].isInteger()) return Json();
 	const std::string_view texts = printed.substr(lineEnd + 1);
-	const std::size_t outputSize = std::min(static_cast<std::size_t>(record["output"].integer()), texts.size());
+	const std::size_t outputSize = static_cast<std::size_t>(record["output"].integer());
+	const std::size_t dataSize = static_cast<std::size_t>(record["data"].integer());
+	// Of an ft that was stopped while it printed, only a part has come.
+	if(outputSize > texts.size() || texts.size() - outputSize != dataSize) return Json();
 	record["output"] = std::string(texts.substr(0, outputSize));
 	record["data"] = std::string(texts.substr(outputSize));
 	return record;

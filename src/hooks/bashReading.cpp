@@ -18,11 +18,23 @@ namespace {
 	// Programs that hand their input to one in a container, as in docker exec -i web bash.
 	const Strings CONTAINERS = {"docker", "podman", "kubectl"};
 
-	// Programs that run the one after their own options, with the letters of the options that take a value.
-	const std::unordered_map<std::string, std::string>& wrappers() {
-		static const std::unordered_map<std::string, std::string> VALUED = {{"env", "uC"}, {"sudo", "ughpCDrtUTR"},
-			{"nohup", ""}, {"exec", "a"}, {"command", ""}, {"nice", "n"}, {"setsid", ""}, {"stdbuf", "ioe"},
-			{"xargs", "IndPLasE"}, {"sshpass", "pfdP"}, {"timeout", "ks"}, {"time", "fo"}};
+	// Programs that run the one after their own options, with the options that take the next word as their value. One
+	// whose value is optional, such as xargs --replace, only takes it behind a =.
+	const std::unordered_map<std::string, bashReading::valuedOptions>& wrappers() {
+		static const std::unordered_map<std::string, bashReading::valuedOptions> VALUED = {
+			{"env", {"uCa", {"--unset", "--chdir", "--argv0"}}},
+			{"sudo", {"ughpCDrtUTR", {"--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--role",
+				"--type", "--other-user", "--command-timeout", "--chroot"}}},
+			{"nohup", {}}, {"exec", {"a", {}}}, {"command", {}}, {"setsid", {}},
+			{"nice", {"n", {"--adjustment"}}},
+			{"ionice", {"cn", {"--class", "--classdata"}}},
+			{"stdbuf", {"ioe", {"--input", "--output", "--error"}}},
+			{"xargs", {"IndPLasE", {"--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+				"--process-slot-var"}}},
+			{"sshpass", {"pfdP", {}}},
+			{"timeout", {"ks", {"--kill-after", "--signal"}}},
+			{"time", {"fo", {"--format", "--output"}}},
+		};
 		return VALUED;
 	}
 
@@ -31,10 +43,10 @@ namespace {
 		return word;
 	}
 
-	// Whether the word after the option is its value, as in -u me, and not in -ume.
-	bool takesNextWord(std::string_view option, const std::string& valued) {
-		if(valued.empty() || text::startsWith(option, "--")) return false;
-		return option.find_first_of(valued) == option.size() - 1;
+	// Whether the word after the option is its value, as in -u me and --user me, and not in -ume or --user=me.
+	bool takesNextWord(std::string_view option, const bashReading::valuedOptions& valued) {
+		if(text::startsWith(option, "--")) return text::isOneOf(option, valued.names);
+		return option.find_first_of(valued.letters) == option.size() - 1;
 	}
 
 	// A pattern goes over the whole word, which may hold all other calls, so it is left for the few with a subscript.
@@ -57,6 +69,7 @@ namespace {
 bashReading::bashReading(const std::string& command) : command(command) {
 	bashScanner scanner(this->command, parts);
 	scanner.readCommands({.start = 0, .end = this->command.size()});
+	outermostCalls = parts.calls.size();
 	readInnerTexts(scanner);
 	const std::size_t count = parts.hereDocs.size();
 	for(std::size_t index = 0; index < count; index++) {
@@ -106,7 +119,7 @@ std::size_t bashReading::programIndexOf(const shellCall& call) const {
 	return count;
 }
 
-std::size_t bashReading::behindOptions(const shellCall& call, std::size_t index, const std::string& valued) const {
+std::size_t bashReading::behindOptions(const shellCall& call, std::size_t index, const valuedOptions& valued) const {
 	while(text::startsWith(wordOf(call, index), "-")) {
 		const std::string_view option = wordOf(call, index);
 		index++;
@@ -126,6 +139,16 @@ std::string bashReading::programOf(const shellCall& call) const {
 
 bool bashReading::isShell(const shellCall& call) const {
 	return text::isOneOf(programOf(call), SHELLS);
+}
+
+std::vector<textSpan> bashReading::textsForShells() const {
+	std::vector<textSpan> texts;
+	for(std::size_t index = 0; index < outermostCalls; index++) {
+		const shellCall& call = parts.calls[index];
+		const std::size_t word = shellTextIndex(call);
+		if(word < call.words.size()) texts.push_back(call.words[word]);
+	}
+	return texts;
 }
 
 std::optional<hereDoc> bashReading::hereDocAt(std::size_t offset) const {
@@ -150,19 +173,25 @@ void bashReading::readInnerTexts(bashScanner& scanner) {
 	parts.isWhole = false;
 }
 
-// The '...' of sh -c '...'.
+// The index of the '...' in sh -c '...', the number of the words for a call without one.
+std::size_t bashReading::shellTextIndex(const shellCall& call) const {
+	const std::size_t count = call.words.size();
+	if(!call.isWhole || !isShell(call)) return count;
+	std::size_t index = call.program + 1;
+	while(index < count && !regex::matches("~^-[a-z]*c$~", wordOf(call, index))) index++;
+	return std::min(index + 1, count);
+}
+
 void bashReading::readShellWord(bashScanner& scanner, std::size_t callIndex) const {
 	const shellCall& call = parts.calls[callIndex];
-	if(!call.isWhole || !isShell(call)) return;
-	std::size_t index = call.program + 1;
-	while(index < call.words.size() && !regex::matches("~^-[a-z]*c$~", wordOf(call, index))) index++;
-	const std::string_view word = wordOf(call, index + 1);
+	const std::size_t index = shellTextIndex(call);
+	const std::string_view word = wordOf(call, index);
 	if(word.size() < 2) return;
 	const std::string_view inner = word.substr(1, word.size() - 2);
 	const bool isSingle = regex::matches("~^'[^']*+'\\z~", word);
 	const bool isDouble = regex::matches("~^\"[^\"]*+\"\\z~", word) && isLiteral(inner);
 	if(!isSingle && !isDouble) return;
-	const textSpan span = call.words[index + 1];
+	const textSpan span = call.words[index];
 	scanner.readCommands({.start = span.start + 1, .end = span.end - 1});
 }
 

@@ -5,9 +5,10 @@
 #include "matchedLevels.h"
 #include "nearMisses.h"
 
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 class lineFilter;
@@ -26,7 +27,16 @@ public:
 		long long number = 0;
 		// Whether the row holds the whole line, so it can be an anchor.
 		bool isAnchor = false;
+		// Whether it is no match but shown beside one: a line around it, or what parts two groups of lines.
+		bool isLabel = false;
 	};
+	// Which places in the file count as the text of a row standing there once more.
+	enum class repeats {
+		ANYWHERE,
+		// Not one that cuts a word or a number short, as ERROR 3 does in ERROR 30.
+		WHOLE_WORDS,
+	};
+	using streamOpener = std::function<std::unique_ptr<byteStream>()>;
 
 	matchPage(long long offset, long long limit) : offset(offset), limit(limit) {}
 
@@ -36,15 +46,18 @@ public:
 	// Each match of a line is a row, so what the page counts is not what the verdict does: lines.
 	void countEachMatch() { among = " of the matches"; }
 	std::size_t rowCount() const { return rows.size(); }
-	// Hands the rows over to be printed another way.
-	std::vector<row> takeRows() { return std::exchange(rows, {}); }
-	// Marks each row from here on whose line stands more than once in the file, less spaces at its end, since such a
-	// line is no anchor by itself: "  [3x pin @12]". Those lines all hold needle.
-	void tagRepeats(std::size_t from, byteStream& stream, const std::string& needle);
+	// Hands over the rows from here on.
+	std::vector<row> takeRows(std::size_t from);
+	// Marks each row from here on whose text, less spaces at its end, stands more than once in the file, in a longer
+	// line too, since such a text is no anchor by itself: "  [3x pin @12]". A blank row is none in any case. The lines
+	// it stands in all hold needle. The file is read once for each MB of rows.
+	void tagRepeats(std::size_t from, const streamOpener& open, const std::string& needle, repeats counted);
 	void cutTo(std::size_t most);
-	void print();
+	static void print(const std::vector<row>& rows);
 
 	bool isCapped() const { return capped; }
+	// Whether there are matches before the page or past it.
+	bool leavesOut() const { return seen > admitted; }
 	// "; showing the first 100", "; showing 101-200" or "; none past offset 200" when the cap or an offset leaves
 	// matches out.
 	std::string shownWords() const;
@@ -94,6 +107,8 @@ struct searchedLine {
 	bool isKept;
 	// Whether PCRE gave up on a line that might count.
 	bool isUnchecked;
+	// Whether the filter keeps the line or gave up on it. Told of every line of an inverted search with a filter.
+	bool mayPass;
 };
 
 // What a search learns for the hints on its answer.
@@ -119,6 +134,8 @@ public:
 
 	// Of an inverted search, which passes over none.
 	long long linesRead() const { return lineCount; }
+	// How many of those the filter keeps or gave up on, 0 for a search without one.
+	long long linesPassing() const { return passingCount; }
 	// How many lines of the files searched PCRE gave up on (patternLimit).
 	long long uncheckedLines() const { return uncheckedCount; }
 	const nearMisses& missesSeen() const { return hints.misses; }
@@ -147,6 +164,7 @@ private:
 	capturedFields fields;
 	matchedLevels levels;
 	long long lineCount = 0;
+	long long passingCount = 0;
 	long long uncheckedCount = 0;
 	Strings untagged;
 
@@ -158,12 +176,13 @@ private:
 	void take(const std::string& path, std::string_view line, const linePlace& place);
 	void show(const std::string& path, std::string_view line, const linePlace& place);
 	void showMatchesAlone(const std::string& path, std::string_view line, const linePlace& place);
-	// The match, or its first group, of each match of the line that has a text.
-	Strings matchesWithText(std::string_view line) const;
+	// The match, or its first group, of each match of the line that has a text. A line PCRE gives up on after its first
+	// match has none, and is counted as unchecked.
+	Strings matchesWithText(std::string_view line);
 	void showCount(const std::string& path, long long matchCount);
 	// The file's rows are those from firstRow on.
 	void tagRepeats(const std::string& path, std::size_t firstRow);
-	// Prints the matches of a file, in their order, with the lines around each.
-	void showInContext(const std::string& path, const std::vector<matchPage::row>& matches) const;
-	void showContextLine(std::string_view line, const linePlace& place) const;
+	// Puts the matches of a file on the page, in their order, with the lines around each.
+	void showInContext(const std::string& path, const std::vector<matchPage::row>& matches);
+	std::string contextLine(std::string_view line, const linePlace& place) const;
 };

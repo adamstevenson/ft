@@ -7,6 +7,11 @@ namespace {
 	const std::string CONTINUING = "?:.,)=&|+";
 	// The same for JavaScript once a } has closed. In a style sheet . and : would start the next block.
 	const std::string CONTINUING_BODY = "?:.&|";
+
+	// Not after a name, which a [ indexes, and not after another [, which starts an attribute.
+	bool mayPrecedeLambda(char character) {
+		return !text::isWordByte(character) && !text::contains(")]>[", std::string_view(&character, 1));
+	}
 }
 
 std::size_t codeLines::after(std::size_t index) {
@@ -49,16 +54,13 @@ bool codeLines::isInPod(std::size_t index) {
 
 void initializerReader::take(char character) {
 	const bool opensValue = isReading && (parentheses > 0 || text::isWordByte(last) || last == '>');
+	const bool opensLambda = isReading && lambdaBraces == 0 && endsLambdaHeader(character, last);
 	last = character;
-	// Statements stand in a body: the : was that of a class whose template arguments have parentheses.
-	if(valueBraces > 0 && character == ';') *this = {};
-	if(valueBraces > 0) {
-		if(character == '{') valueBraces++;
-		if(character == '}') valueBraces--;
-		return;
-	}
-	if(character == '{' && opensValue) {
-		valueBraces = 1;
+	// Statements stand in a body: the : was that of a class whose template arguments have parentheses. Those of a
+	// lambda stand in a value.
+	if(valueBraces > 0 && parentheses == 0 && lambdaBraces == 0 && character == ';') *this = {};
+	if(valueBraces > 0 || (character == '{' && opensValue)) {
+		readValue(character, opensLambda);
 	} else if(character == '{' || character == '}' || character == ';') {
 		*this = {};
 		last = character;
@@ -70,6 +72,28 @@ void initializerReader::take(char character) {
 	} else if(parentheses == 0) {
 		readName(character);
 	}
+}
+
+void initializerReader::readValue(char character, bool opensLambda) {
+	if(character == '{') valueBraces++;
+	if(character == '}') valueBraces--;
+	if(opensLambda) lambdaBraces = valueBraces;
+	if(valueBraces < lambdaBraces) lambdaBraces = 0;
+}
+
+bool initializerReader::endsLambdaHeader(char character, char before) {
+	if(character == '[' && !isInLambdaHeader && mayPrecedeLambda(before)) {
+		isInLambdaHeader = true;
+		headerBrackets = 1;
+		return false;
+	}
+	if(!isInLambdaHeader) return false;
+	if(character == '(' || character == '[') headerBrackets++;
+	if(character == ')' || character == ']') headerBrackets--;
+	const bool isAttribute = character == '[' && before == '[';
+	const bool isBody = character == '{' && headerBrackets == 0;
+	if(isAttribute || isBody || character == ';' || headerBrackets < 0) isInLambdaHeader = false;
+	return isBody;
 }
 
 void initializerReader::readName(char character) {

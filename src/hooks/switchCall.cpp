@@ -19,7 +19,7 @@ namespace {
 }
 
 switchCall switchCall::of(const std::string& program, const Strings& arguments, const ownOptions& own) {
-	switchCall call{.action = arguments[0], .names = {}, .project = "", .isDry = false, .options = {}};
+	switchCall call{.action = arguments[0], .names = {}, .project = "", .isDry = false, .called = {}, .options = {}};
 	const std::size_t count = arguments.size();
 	for(std::size_t index = 1; index < count; index++) {
 		const std::string& word = arguments[index];
@@ -36,7 +36,11 @@ switchCall switchCall::of(const std::string& program, const Strings& arguments, 
 			}
 			const std::optional<std::string> value = valueOf(arguments, index);
 			if(!value) fail(program + ": " + name + " needs a value", FT_NO_MATCH);
-			call.options[name] = *value;
+			if(name == CALLING) {
+				call.called.push_back(*value);
+			} else {
+				call.options[name] = *value;
+			}
 		}
 	}
 	call.project = call.options.get("--project");
@@ -48,12 +52,11 @@ switchCall switchCall::of(const std::string& program, const Strings& arguments, 
 }
 
 Strings switchCall::pathsCalled(const std::string& program) const {
-	if(!options.has(CALLING)) return {};
+	if(called.empty()) return {};
 	const Strings off = {"off", "uninstall"};
 	if(!text::isOneOf(action, off)) fail(program + ": " + CALLING + " belongs to \"" + program + " off\"", FT_NO_MATCH);
-	const std::string& named = options.get(CALLING);
-	if(named.empty()) fail(program + ": " + CALLING + " needs a value", FT_NO_MATCH);
-	return text::split(":", named);
+	if(text::isOneOf("", called)) fail(program + ": " + CALLING + " needs a value", FT_NO_MATCH);
+	return called;
 }
 
 void switchCall::requireNames(const std::string& program, const std::string& what, const Strings& known) const {

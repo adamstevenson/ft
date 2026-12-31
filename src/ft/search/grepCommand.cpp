@@ -45,6 +45,10 @@ namespace {
 	const std::string ONE_NAME = "~^(?:\\\\b)?[A-Za-z_]\\w{2,}(?:\\\\b)?(?:(?:\\\\s[*])?\\\\[(])?$~";
 	const std::string BASIC_REGEX = "~\\\\(\\||\\{\\d)~";
 	const std::string ESCAPED_CHARACTER = "~\\\\([.\\[\\](){}*+?|^$])~";
+	// A line break as a pattern writes it. A set of characters, any other escape and a break that may be left out are
+	// passed over whole.
+	const std::string LINE_BREAK = R"re(~(?:\[\^?\]?(?:\\.|[^\]\\])*\]|(?:\\(?:n|x0[aA]|x\{0*[aA]\})|\n)(?=[?*{]))re"
+		R"re(|\\(?!n|x0[aA]|x\{0*[aA]\}).)(*SKIP)(*FAIL)|\\(?:n|x0[aA]|x\{0*[aA]\})|\n~s)re";
 
 	class grepCommand : public ftCommand {
 	public:
@@ -105,6 +109,15 @@ namespace {
 
 	std::string needleOf(const std::string& bare, const flagValues& flags, const std::string& modifiers) {
 		return patternLiteral::required(regexTools::delimit(writtenSource(bare, flags), modifiers));
+	}
+
+	// Whether each match of the pattern, as writtenSource() gives it, holds a line break. One inside a group is not told.
+	// Each break is read as more of them than the pattern has other characters, so they are the longest literal in it.
+	bool needsLineBreak(const std::string& source) {
+		if(!regex::matches(LINE_BREAK, source)) return false;
+		const std::string breaks = text::repeat("\n", static_cast<long long>(source.size()) + 1);
+		const std::string marked = regex::replace(LINE_BREAK, breaks, source);
+		return text::contains(patternLiteral::required("~" + marked + "~"), "\n");
 	}
 
 	// Each pattern's literals are watched on their own.
@@ -180,11 +193,20 @@ namespace {
 			const std::size_t patternCount = bares.size();
 			for(std::size_t index = 0; index < patternCount; index++) searchFor(index);
 			if(seeksCarriageReturn) noteCarriageReturns();
+			const std::string lineBreaks = lineBreakWords();
+			if(!shape.isInverted && !lineBreaks.empty()) misses.push_back(lineBreaks);
 			if(total == 0) return answerNothing();
+			printRows();
 			return answerMatches();
 		}
 
 	private:
+		// What one pattern found, and the rows it has on the page.
+		struct patternRows {
+			long long found;
+			std::vector<matchPage::row> rows;
+		};
+
 		const Strings& bares;
 		const flagValues& flags;
 		const std::string& modifiers;
@@ -195,11 +217,15 @@ namespace {
 		// Each pattern as the PCRE to run, and that delimited.
 		Strings sources;
 		Strings patterns;
+		// Beside each pattern.
+		std::vector<patternRows> rowsFound;
 		orderedMap<std::string, long long> fileCounts;
 		long long total = 0;
 		std::size_t patternsFound = 0;
 		// Counted for an inverted search.
 		long long linesRead = 0;
+		// Of those, the ones its filter keeps or gave up on.
+		long long linesPassing = 0;
 		// The lines PCRE gave up on.
 		long long uncheckedLines = 0;
 		// The files whose rows are not marked when their line stands there more than once.
@@ -229,10 +255,13 @@ namespace {
 			shape.countsLines = flags.has("-c") || shape.namesFiles;
 			if(!shape.countsLines) shape.context = std::clamp(flags.integer("-C"), 0LL, MOST_CONTEXT);
 			shape.showsMatchOnly = flags.has("-o") && shape.context == 0;
+			if(flags.has("-o") && shape.context > 0) {
+				ftReport::reading("only_matching was not used: with context the whole lines are shown");
+			}
 			if(shape.showsMatchOnly && !shape.countsLines) page.countEachMatch();
 			shape.clip = clip();
 			const bool isPlainListing = !shape.countsLines && shape.context == 0;
-			shape.tagsRepeats = isPlainListing && !shape.showsMatchOnly && !flags.has("--no-tag")
+			shape.tagsRepeats = !shape.countsLines && !shape.showsMatchOnly && !flags.has("--no-tag")
 				&& !toolMentions::isHidden("batch");
 			shape.talliesGroups = isPlainListing && !shape.isInverted && bares.size() == 1 && regex::groupCount(patterns[0]) > 0;
 		}
@@ -243,7 +272,6 @@ namespace {
 			if(!shape.isInverted) needle = needleOf(bare, flags, modifiers);
 			patternSearch search(patterns[index], needle, {shape, filter, targets}, page);
 			if(!shape.isInverted) search.watch(nearMissesOf(bare, flags, modifiers), wordToWatch(bare));
-			if(bares.size() > 1 && !page.isCapped()) ftReport::label("# " + bare + "\n");
 			long long found = 0;
 			const std::size_t fileCount = targets.paths().size();
 			for(std::size_t file = 0; file < fileCount; file++) {
@@ -256,6 +284,7 @@ namespace {
 			total += found;
 			if(found > 0) patternsFound++;
 			linesRead += search.linesRead();
+			linesPassing += search.linesPassing();
 			uncheckedLines += search.uncheckedLines();
 			const bool isUnmatched = found == 0 || (shape.isInverted && found == search.linesRead());
 			if(isUnmatched && carriageReturns::areSoughtBy(sources[index], modifiers)) seeksCarriageReturn = true;
@@ -266,7 +295,7 @@ namespace {
 				ftReport::label(search.captured().text() + "\n");
 				if(!flags.has("--limit")) page.cutTo(capturedTally::PAGE);
 			}
-			page.print();
+			rowsFound.push_back({found, page.takeRows(0)});
 			const std::string explained = missExplained(bare, isFixed());
 			if(found == 0 && !explained.empty()) misses.push_back(explained);
 			if(isFixed() && !shape.isInverted) {
@@ -277,6 +306,42 @@ namespace {
 			if(bares.size() == 1 && !shape.isInverted) levelWords = clause(search.levelsMatched().words());
 			nearMissWords += clauseFor(bare, search.missesSeen().words(found));
 			fieldWords += clauseFor(bare, search.fieldsMatched().words());
+		}
+
+		// The rows of each pattern under its name. Where the page leaves matches out, the name has their count, so that a
+		// pattern whose matches lie past the page does not pass for one that has none.
+		void printRows() {
+			Strings unmatched;
+			const std::size_t patternCount = bares.size();
+			for(std::size_t index = 0; index < patternCount; index++) {
+				patternRows& each = rowsFound[index];
+				if(page.leavesOut() && each.found == 0) {
+					unmatched.push_back(bares[index]);
+					continue;
+				}
+				std::string counted;
+				if(page.leavesOut()) counted = " (" + linesCounted(each.found) + ")";
+				if(patternCount > 1) ftReport::label("# " + bares[index] + counted + "\n");
+				matchPage::print(each.rows);
+				each.rows = {};
+			}
+			if(unmatched.empty()) return;
+			std::string none = "no match for ";
+			if(shape.isInverted) none = "no line without a match for ";
+			ftReport::label(none + briefList::of(unmatched) + "\n");
+		}
+
+		// Why patterns that go on over a line end find nothing line by line, '' when there is none.
+		std::string lineBreakWords() const {
+			Strings broken;
+			for(const std::string& bare : bares) {
+				if(needsLineBreak(writtenSource(bare, flags))) broken.push_back(bare);
+			}
+			if(broken.empty()) return "";
+			std::string never = "it never matches";
+			if(bares.size() > 1) never = briefList::of(broken) + " never matches";
+			if(broken.size() > 1) never = briefList::of(broken) + " never match";
+			return "lines are searched one by one, so " + never + "; multiline=true matches over lines";
 		}
 
 		void noteCarriageReturns() {
@@ -308,9 +373,13 @@ namespace {
 			return quantity::of(paths.size(), "file", "files");
 		}
 
-		// "every line of a.txt matches x". A file without lines is told apart, so that it does not pass for a sound one.
+		// "every line of a.txt matches x". A file without lines is told apart, so that it does not pass for a sound one, and
+		// so is a filter that keeps none of them.
 		std::string allMatchedWords() const {
 			const std::string searched = searchedWords();
+			if(linesRead > 0 && linesPassing == 0 && filter.filters()) {
+				return "no line of " + searched + " passes" + filter.words();
+			}
 			if(linesRead > 0) {
 				return "every line of " + searched + filter.words() + " matches " + text::join(" and ", bares)
 					+ patternLimit::clause(uncheckedLines, "line", "lines");
@@ -375,10 +444,14 @@ namespace {
 			}
 		}
 
+		std::string linesCounted(long long count) const {
+			if(shape.isInverted) return quantity::of(count, "line without a match", "lines without a match");
+			return quantity::of(count, "matching line", "matching lines");
+		}
+
 		// "12 matching lines in 3 of 40 files", "3 of 40 files match" for -l and -c, "in src/a.php" for one file.
 		std::string matchesCounted() const {
-			std::string lines = quantity::of(total, "matching line", "matching lines");
-			if(shape.isInverted) lines = quantity::of(total, "line without a match", "lines without a match");
+			const std::string lines = linesCounted(total);
 			const long long searched = static_cast<long long>(targets.paths().size());
 			const std::string matched = std::to_string(fileCounts.size());
 			if(shape.countsLines) return matched + " of " + quantity::of(searched, "file", "files") + " match, " + lines;
@@ -476,11 +549,12 @@ namespace {
 			}
 			if(blocks.count() == 0) {
 				return inputSample::noResultInFile("no match for " + text::join(" or ", bares)
-					+ patternLimit::clause(blocks.uncheckedLines(), "line", "lines") + targets.decodedWords()
-					+ targets.clauses(), targets.paths()[0]);
+					+ patternLimit::clause(blocks.uncheckedLines(), "line", "lines") + clause(lineBreakWords())
+					+ targets.decodedWords() + targets.clauses(), targets.paths()[0]);
 			}
 			blocks.writeVerdict(patternsCounted(bares));
 			blocks.writeNotes();
+			ftReport::note(lineBreakWords());
 			writeFormsNotes();
 			return FT_OK;
 		}
@@ -535,7 +609,9 @@ Json grepCommand::spec() const {
 		})},
 		{"synonyms", Json::object({{"name", "include"}})},
 		{"coveredParams", Json::object({{"all", sharedParams::alwaysOn(
-			"dropped all=true: ft_grep always searches hidden files and vendor folders")}})},
+			"dropped all=true: ft_grep always searches hidden files and vendor folders")},
+			{"line_numbers", sharedParams::alwaysOn(
+				"dropped line_numbers=true: ft_grep always prints line numbers")}})},
 		{"description", "Search files (grep -rn, rg). matches=[...] runs several PCREs in ONE call"
 			+ toolMentions::advice(": find every edit site before ONE ft_batch") + ". Prints [path:]line:text"
 			+ toolMentions::advice("; an untagged line is unique, an anchor; one repeated is tagged [Nx pin @L] "

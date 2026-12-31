@@ -30,6 +30,11 @@ public:
 	virtual bool leads() const { return false; }
 	// Whether a note says there may be more to do, so the reply must not also say that nothing is left to check.
 	virtual bool reopens() const { return false; }
+	// Several calls may be answered at once. The dispatcher lets only one of them at a time ask an advisor or have it
+	// remember, and holds that from the notes of a call until the call is remembered, so two calls do not both earn a note
+	// given once. An advisor whose notes take long, as it walks folders or starts ft, answers true and guards its state
+	// itself, so no other call waits for it.
+	virtual bool guardsItself() const { return false; }
 };
 
 // The files this session's own ft calls wrote, and when. A file ft wrote a moment ago, and nothing has changed since,
@@ -41,7 +46,8 @@ public:
 	void remember(const std::string& tool, const Json& arguments) override;
 	// A batch refused in part has written the files its report lists.
 	void rememberRefusal(const std::string& tool, const Json& arguments, const std::string& answer) override;
-	// Whether ft's own write is the last change to the file.
+	// Whether ft's own write is the last change to the file. Only for advisors that do not guard themselves: they ask
+	// while the dispatcher keeps other calls out.
 	bool wroteLast(const std::string& file) const;
 
 private:

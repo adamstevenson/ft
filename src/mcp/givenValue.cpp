@@ -2,18 +2,30 @@
 
 #include "fail.h"
 #include "givenPath.h"
+#include "numbers.h"
 
 #include <unordered_set>
 
 namespace {
+	// A real with every digit it was given with, of which Json::text() keeps 14.
+	std::string written(const Json& value) {
+		if(value.isReal()) return numbers::exact(value.real());
+		return value.text();
+	}
+
 	std::string textOf(const Json& value, const std::string& label) {
 		if(givenValue::isGroup(value)) fail(label + " must be text");
-		return value.text();
+		if(value.isBool()) fail(givenValue::booleanRefusal(label, value));
+		return written(value);
 	}
 }
 
 bool givenValue::isGroup(const Json& value) {
 	return value.isList() || value.isObject();
+}
+
+std::string givenValue::booleanRefusal(const std::string& name, const Json& value) {
+	return name + " must be text, not " + value.plain();
 }
 
 std::string givenValue::text(const Json& arguments, const std::string& name) {
@@ -32,8 +44,10 @@ Json::List givenValue::list(const Json& value) {
 }
 
 Strings givenValue::texts(const Json& arguments, const std::string& name) {
+	const Json& given = arguments[name];
+	if(given.isBool()) fail(booleanRefusal(name, given));
 	Strings listed;
-	for(const Json& item : list(arguments[name])) {
+	for(const Json& item : list(given)) {
 		listed.push_back(textOf(item, name + "[" + std::to_string(listed.size()) + "]"));
 	}
 	return listed;
@@ -41,7 +55,7 @@ Strings givenValue::texts(const Json& arguments, const std::string& name) {
 
 Strings givenValue::texts(const Json& value) {
 	Strings listed;
-	for(const Json& item : list(value)) listed.push_back(item.text());
+	for(const Json& item : list(value)) listed.push_back(written(item));
 	return listed;
 }
 

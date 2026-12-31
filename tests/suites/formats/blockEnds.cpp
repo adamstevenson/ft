@@ -103,7 +103,153 @@ function g() {
 )TEXT", "1-7", {}, {{"/one/", "2-4"}}},
 	};
 
+	const std::vector<formatSamples::sample> LAMBDAS = {
+		{"members.cpp", R"TEXT(Foo::Foo()
+	: onEvent([](int a) {
+		use(a);
+	}), size{0}
+	, name{"x"}
+{
+	body();
+}
+Bar::Bar()
+	: cb{[this]{ run(); }}
+	, size{0}
+{
+	second();
+}
+Timer::Timer()
+	: timer([this] { tick(); update(); })
+	, size{0}
+{
+	third();
+}
+Deep::Deep()
+	: start([a = int{1}](int b) {
+		if(b) {
+			one();
+		}
+		if(a) {
+			two();
+		}
+	}), size{0}
+{
+	fourth();
+}
+int last() {
+}
+)TEXT", "1-8 9-14 15-20 21-32 33-34", {{"Foo", "1-8"}, {"Bar", "9-14"}, {"Timer", "15-20"}, {"Deep", "21-32"}},
+			{{"/body/", "1-8"}, {"/use/", "2-4"}, {"/second/", "9-14"}, {"/third/", "15-20"}, {"/one/", "23-25"},
+				{"/two/", "26-28"}, {"/fourth/", "21-32"}}},
+
+		// The : of a class is not that of a constructor, and its methods hold statements too.
+		{"handler.h", R"TEXT(template<typename R, typename... A>
+class handler<R(A...)>
+	: base
+{
+public:
+	[[nodiscard]] int size() { return 1; }
+	handler() {
+		start();
+	}
+};
+class after {
+	int a;
+};
+)TEXT", "2-10 11-13", {{"handler", "2-10"}, {"after", "11-13"}}, {{"/start/", "7-9"}, {"/int a;/", "12-12"}}},
+	};
+
+	const std::vector<formatSamples::sample> PERL_TEXTS = {
+		{"texts.pl", R"TEXT(sub f {
+	warn(qq{No header.
+I'll continue}) if 1;
+	return;
+}
+sub g {
+	my $x = "it's {
+not } } closed";
+	my $y = 'a
+} b';
+	later();
+}
+sub h {
+	my ($c, $d) = ($`, $');
+	$c =~ s{
+		\} # isn't code
+	} # nor's this {
+	{
+		"b";
+	}xe;
+	return $c =~ m/
+		" { # a quote
+	/x;
+}
+sub i {
+	my %h = (y => 1, s => 2);#don't
+	return q|it's {
+}| . qq[
+[
+}
+]
+];
+}
+
+=pod
+
+I can't say q{ or "so.
+
+=cut
+
+sub j {
+	return 1;
+}
+sub k {
+	die \"it's {";
+}
+sub l {
+	s,',\\',g;
+	return $1 if(/\G"a/ or # first
+		/\G'{/ or /(?!['"])/);
+}
+sub m {
+	return split(m,/,, $_[0]);
+}
+)TEXT", "1-5 6-12 13-24 25-33 41-43 44-46 47-51 52-54", {{"f", "1-5"}, {"g", "6-12"}, {"h", "13-24"}, {"i", "25-33"},
+				{"j", "41-43"}, {"k", "44-46"}, {"l", "47-51"}},
+			{{"/return;/", "1-5"}, {"/later/", "6-12"}, {"/return .c/", "13-24"}, {"/return 1/", "41-43"}}},
+	};
+
 	const std::vector<formatSamples::sample> PROGRAMS = {
+		{"names.sql", R"TEXT(CREATE PROCEDURE p @begin DATE, @end DATE
+AS
+BEGIN
+	SELECT 1;
+	SELECT [case], [end] FROM t;
+END
+GO
+CREATE PROCEDURE q()
+BEGIN
+	IF 1 THEN
+		SELECT t.case, t.b FROM t;
+	END IF;
+	SELECT 2;
+END;
+CREATE PROCEDURE r AS
+BEGIN
+	DECLARE @case INT = 1;
+	SELECT @case;
+END;
+CREATE FUNCTION s() RETURNS INT AS
+BEGIN
+	SELECT ARRAY[CASE a
+	WHEN 1 THEN 2
+END];
+	RETURN 1;
+END;
+CREATE TABLE u (a int);
+)TEXT", "1-6 8-14 15-19 20-26 27", {{"p", "1-6"}, {"q", "8-14"}, {"r", "15-19"}, {"s", "20-26"}},
+			{{"/SELECT 1/", "1-6"}, {"/SELECT 2/", "8-14"}, {"/TABLE u/", "27-27"}}},
+
 		{"lines.sql", R"TEXT(CREATE PROCEDURE one1() BEGIN SELECT 1; SELECT 2; END;
 CREATE TABLE t (a int);
 CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET a = CASE a WHEN 1 THEN 2 END; END;
@@ -458,6 +604,8 @@ int after;
 
 	const testGroup GROUP("formats", {
 		{"parameters taken apart", [](testCase& test) { formatSamples::check(test, TAKEN_APART); }},
+		{"lambdas among the members of a constructor", [](testCase& test) { formatSamples::check(test, LAMBDAS); }},
+		{"Perl's texts over several lines", [](testCase& test) { formatSamples::check(test, PERL_TEXTS); }},
 		{"ends of stored programs", [](testCase& test) { formatSamples::check(test, PROGRAMS); }},
 		{"ends of here-documents", [](testCase& test) { formatSamples::check(test, HERE_DOCUMENTS); }},
 		{"alternatives of a preprocessor", [](testCase& test) { formatSamples::check(test, ALTERNATIVES); }},

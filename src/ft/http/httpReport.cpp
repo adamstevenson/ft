@@ -2,7 +2,6 @@
 
 #include "certificateCheck.h"
 #include "credentialHeaders.h"
-#include "encoding.h"
 #include "ftReport.h"
 #include "localServer.h"
 #include "networkTarget.h"
@@ -184,6 +183,10 @@ void httpReport::writeBody() const {
 	const decodedBody body = readableBody();
 	httpBodyView::write(body.text, mediaType(), display);
 	if(!body.charset.empty()) ftReport::note("the body was decoded from " + body.charset);
+	if(body.strays > 0) {
+		ftReport::note("the body is not UTF-8 as it says; " + quantity::of(body.strays, "stray byte", "stray bytes")
+			+ " shown as U+FFFD");
+	}
 }
 
 bool httpReport::wasUnverified() const {
@@ -197,8 +200,7 @@ void httpReport::noteUnverified(const std::string& host) {
 
 // Text that broke off in the middle of a character is still text.
 decodedBody httpReport::readableBody() const {
-	if(cut().empty()) return decodedBody::of(finalBody(), header("content-type"));
-	return decodedBody::of(std::string(encoding::wholeCharacters(finalBody())), header("content-type"));
+	return decodedBody::of(finalBody(), header("content-type"), !cut().empty());
 }
 
 std::string httpReport::redirectChain() const {

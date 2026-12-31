@@ -46,6 +46,33 @@ export class UserService {
 				{"handler", "26-27"}, {"typed", "29-30"}, {"onDrag", "32-35"}}},
 	};
 
+	const std::vector<formatSamples::sample> GENERIC = {
+		{"Lists.java", R"TEXT(class Lists {
+	public static <T> List<T> of(T a) {
+		return x;
+	}
+	public <T extends Comparable<T>> T most(T a) {
+	}
+	@SafeVarargs
+	private static <K, V> Map<K, ? extends V> pairs(K... a) {
+	}
+	<T> void put(T a) {
+	}
+	public <T> Lists(T a) {
+	}
+	int plain() {
+		Lists.<String>of(a);
+	}
+}
+)TEXT", "1-17 2-4 5-6 8-9 10-11 12-13 14-16",
+			{{"of", "2-4"}, {"most", "5-6"}, {"pairs", "8-9"}, {"put", "10-11"}, {"plain", "14-16"}}},
+
+		{"Most.kt", R"TEXT(fun <T : Comparable<T>> most(a: T): T {
+	return a
+}
+)TEXT", "1-3", {{"most", "1-3"}}},
+	};
+
 	const std::vector<formatSamples::sample> SQL = {
 		{"options.sql", R"TEXT(CREATE OR ALTER PROCEDURE dbo.third_one AS
 BEGIN
@@ -72,6 +99,7 @@ END;
 
 	const testGroup GROUP("formats", {
 		{"members of a TypeScript class", [](testCase& test) { formatSamples::check(test, TYPESCRIPT); }},
+		{"methods with types of their own", [](testCase& test) { formatSamples::check(test, GENERIC); }},
 		{"options of an SQL create", [](testCase& test) { formatSamples::check(test, SQL); }},
 	});
 }

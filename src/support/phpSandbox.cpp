@@ -18,15 +18,32 @@ namespace {
 		"symlink", "link", "posix_mkfifo", "posix_mknod"};
 	// error_log() stays, as scripts write to stderr with it; it can send mail too, and this program sends none.
 	const std::string NO_MAIL = "sendmail_path=/bin/false";
+
+	// The text as a value of php's settings. Without the quotes and backslashes a " in it ends the settings there, and
+	// php leaves out all that come after it; ${NAME} would be a variable's value.
+	std::string quotedSetting(const std::string& value) {
+		std::string quoted = "\"";
+		for(const char byte : value) {
+			if(byte == '\\' || byte == '"' || byte == '$') quoted += '\\';
+			quoted += byte;
+		}
+		return quoted + "\"";
+	}
 }
 
 Strings phpSandbox::options(const std::string& folder, long long seconds) {
 	Strings options = {"-n"};
 	for(const std::string& setting : {std::string("display_errors=1"), "max_execution_time=" + std::to_string(seconds),
-		"open_basedir=" + folder, "disable_functions=" + text::join(",", DISABLED_FUNCTIONS), NO_MAIL,
+		"disable_functions=" + text::join(",", DISABLED_FUNCTIONS), NO_MAIL,
 		std::string("allow_url_fopen=0"), std::string("allow_url_include=0"), std::string("memory_limit=64M"),
-		std::string("ffi.enable=0"), std::string("zend.assertions=-1"), std::string("error_reporting=32767")}) {
+		std::string("ffi.enable=0"), std::string("zend.assertions=-1"), std::string("error_reporting=32767"),
+		"open_basedir=" + quotedSetting(folder)}) {
 		options.insert(options.end(), {"-d", setting});
 	}
 	return options;
+}
+
+std::string phpSandbox::problemWith(const std::string& folder) {
+	if(!text::contains(folder, ":")) return "";
+	return "PHP cannot be held to " + folder + ", as its open_basedir takes a colon for the end of a folder's name";
 }

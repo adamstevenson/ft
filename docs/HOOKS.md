@@ -57,15 +57,18 @@ ft-hook (global): off: ftGuard, searchGuard, reviewGate
 
 Your other settings and hooks stay as they are. So does a command of yours that runs one of these hooks and does other
 work too: `ft-hook off` shows it, leaves it on and exits 1, so take the hook out of it by hand. Writing a file counts as
-other work, and so does anything `ft-hook` cannot read for certain. Before each change the file is copied to
-`settings.json.bak-ft-hook-<time>` beside it.
+other work, and so does anything `ft-hook` cannot read for certain, and a program of yours that is given the hook to
+run, as in `my-log ft-hook ftGuard`. `env`, `nice`, `nohup` and `timeout` before the hook do not count. Before each
+change the file is copied to `settings.json.bak-ft-hook-<time>` beside it.
 
 The entries name `ft-hook` by its whole path. If you move the program, run `ft-hook on` again, which renews them. It
-does not change a command of yours that does other work too, so correct the path there by hand. `ft-hook status` names
+does not change a command of yours that does other work too, even beside an entry it renews, so correct the path there
+by hand. `ft-hook status` names
 a program that is not there and says which of the two to do.
 
 `ft-hook off` takes out these hooks whichever `ft-hook` they call. With `--calling <program>` it takes out only those
-that call that one, and `uninstall.sh` uses this to leave the hooks of another installation.
+that call that one, and `uninstall.sh` uses this to leave the hooks of another installation. Give `--calling` once more
+for each other path of the program.
 
 ## What the guards let through
 
@@ -76,7 +79,16 @@ to the MCP tools, unless `FT_CLI=1` stands before the command. It does not judge
 What counts as running there is the words behind `ssh h`, a here-doc of `ssh`, and one that `cat` hands to it, as in
 `cat <<'EOF' | ssh h bash`. A text that reaches `ssh` in another way is still judged: through `"$(cat <<'EOF' ...)"`,
 `echo ... | ssh h bash` or `{ ...; } | ssh h bash`. So is a command for another machine inside `bash -c "..."` when
-the text holds a `$`, since the value may change what the inner shell runs here.
+the text holds a `$` or a backtick, since the value may change what the inner shell runs here, and when it holds both a
+backslash and a `'`.
+
+A pipeline with a here-doc is refused when `tee` writes a file in it, or when it has a `cat` and a `>` to a file. The
+output of a program may be saved, as in `python3 - <<'EOF' | tee out.txt`, when the here-doc is the code for
+`python`, `php`, `node`, `ruby`, `perl`, `lua` or `Rscript`, or the input of `curl` or of a database client such as
+`psql`. When a script, code or a module is named, as in `python3 run.py` and `perl -pe 1`, the here-doc is data that may
+be handed on, so this is refused. So is `tee` behind any other program that gets one, such as `sort`, `jq` or `bash`.
+Use `> out.txt` there.
+
 The message of a commit may name any command when it comes from a quoted here-doc (`<<'EOF'`), through
 `git commit -F -` or `git commit -m "$(cat <<'EOF' ...)"`, and so may what `ft` reads from one. The commands beside it
 are judged. Where `ftGuard` cannot tell how bash reads a command, it leaves nothing out and judges all of it.

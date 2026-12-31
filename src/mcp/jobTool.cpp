@@ -13,11 +13,13 @@
 #include "procTable.h"
 #include "programTools.h"
 #include "regex.h"
+#include "toolMentions.h"
 #include "wallClock.h"
 #include "wording.h"
 
 #include <algorithm>
 #include <functional>
+#include <unistd.h>
 
 namespace {
 	using jobs = std::vector<backgroundJob>;
@@ -30,6 +32,12 @@ namespace {
 	// for the watcher to record the ending.
 	constexpr double DEFAULT_GRACE = 3;
 	constexpr double STOP_WAIT = 3;
+	// What ft_kill gets for a grace of 0, with which it would send no KILL.
+	constexpr double LEAST_GRACE = 0.01;
+	// How long a process that a stopped job left, such as one that cleans up after it, gets to end by itself.
+	constexpr double CLEANUP_WAIT = 0.5;
+	// How many of the processes left are named.
+	constexpr std::size_t NAMED_LEFT = 3;
 	constexpr std::size_t TAIL_LINES = 10;
 	constexpr long long TAIL_BYTES = 65536;
 	constexpr long long DEFAULT_LOG_LINES = 100;
@@ -86,7 +94,7 @@ namespace {
 	std::string stateText(const backgroundJob& job) {
 		if(job.pid == 0 && job.isRunning()) return "starting, with no pid yet";
 		if(job.isRunning()) return "running " + runtimeOf(job) + ", pid " + std::to_string(job.pid);
-		if(!job.end) return "gone; how it ended was not recorded, as its watcher was stopped too";
+		if(!job.end) return "gone; how it ended was not recorded";
 		return endingText(*job.end) + " after " + runtimeOf(job);
 	}
 
@@ -136,6 +144,80 @@ namespace {
 		}
 		givenValue::append(lines, tail);
 		return reply(lines, data, {job.log()});
+	}
+
+	// The beginning of a long command; the status of one job shows all of it.
+	std::string shownCommand(const backgroundJob& job) {
+		return utf8Text::clipped(job.display, procTable::CLIP);
+	}
+
+	// The session that a job's watcher began for it. What the job started is in it even when its own parent has ended.
+	struct jobSession {
+		// 0 when the job's process has gone.
+		long long id = 0;
+		long long watcher = 0;
+	};
+
+	jobSession sessionOf(const backgroundJob& job) {
+		const std::optional<runningProcess> process = procTable::withoutCommand(job.pid);
+		if(!process || process->startTicks != job.startTicks) return {};
+		return {process->session, process->parent};
+	}
+
+	// Every process of the session but the watcher, which has yet to record the ending. None of this server's own session,
+	// which may hold its callers.
+	Processes membersOf(const jobSession& session) {
+		if(session.id == 0 || session.id == ::getsid(0)) return {};
+		Processes members = procTable::everyone();
+		std::erase_if(members, [&](const runningProcess& process) {
+			return process.session != session.id || process.pid == session.watcher || procTable::hasExited(process);
+		});
+		return members;
+	}
+
+	// The job's process, every process under it, as a dev server's workers die with it, and those of its session that are
+	// no longer under it. None when the job's process has gone.
+	Processes processesOf(const backgroundJob& job, const jobSession& session) {
+		if(session.id == 0) return {};
+		const Pids tree = procTable::treeOf(job.pid);
+		Pids roots = {job.pid};
+		for(const runningProcess& member : membersOf(session)) {
+			if(!holdsPid(tree, member.pid)) roots.push_back(member.pid);
+		}
+		Processes processes;
+		for(const long long pid : procTable::treesOf(roots)) {
+			const std::optional<runningProcess> process = procTable::withoutCommand(pid);
+			if(process && !procTable::hasExited(*process)) processes.push_back(*process);
+		}
+		return processes;
+	}
+
+	Pids pidsOf(const Processes& processes) {
+		Pids pids;
+		for(const runningProcess& process : processes) pids.push_back(process.pid);
+		return pids;
+	}
+
+	// Those of a job's processes that still run, and those started in its session since.
+	Processes leftOf(Processes processes, const jobSession& session) {
+		std::erase_if(processes, [](const runningProcess& process) { return !procTable::stillRuns(process); });
+		const Pids known = pidsOf(processes);
+		for(const runningProcess& member : membersOf(session)) {
+			if(!holdsPid(known, member.pid)) processes.push_back(member);
+		}
+		return processes;
+	}
+
+	// ", but 1 of its processes still runs: pid 12 node worker.js; ft_kill pids=[12] grace=3 ends it"
+	std::string leftWords(Processes left) {
+		for(runningProcess& process : left) process.command = procTable::commandOrName(process.pid);
+		Strings pids;
+		for(const long long pid : pidsOf(left)) pids.push_back(std::to_string(pid));
+		std::string object = "it";
+		if(left.size() > 1) object = "them";
+		return ", but " + quantity::of(left.size(), "of its processes still runs", "of its processes still run") + ": "
+			+ procTable::named(left, NAMED_LEFT) + toolMentions::advice("; ft_kill pids=[" + text::join(",", pids)
+			+ "] grace=" + numbers::shown(DEFAULT_GRACE) + " ends " + object);
 	}
 
 	// The folder whose jobs a call sees: its base, resolved, or '' for every job.
@@ -294,6 +376,25 @@ namespace {
 			+ folder + "/output.log");
 	}
 
+	// Ends a job whose start the client took back, and forgets it, as nobody was told of it. The watcher records the
+	// ending first, or it would write into a folder that is being removed.
+	void withdraw(const std::string& folder) {
+		const std::optional<backgroundJob> started = jobStore::load(folder);
+		if(!started) return;
+		const jobSession session = sessionOf(*started);
+		const Processes processes = processesOf(*started, session);
+		waitUntil([&]() {
+			const Pids left = pidsOf(leftOf(processes, session));
+			for(const long long pid : left) procTable::stopTree(static_cast<pid_t>(pid));
+			return left.empty() && hasEnded(folder);
+		}, STOP_WAIT);
+		const jobStore::lock lock;
+		const std::optional<backgroundJob> ended = jobStore::load(folder);
+		// Another server may have put a job in its place.
+		if(!ended || ended->pid != started->pid || ended->startTicks != started->startTicks) return;
+		if(!ended->isRunning()) forget(*ended);
+	}
+
 	// "started job web (pid 4312): php -S 127.0.0.1:8000; running after 1.0s", the log's path and the output so far,
 	// so a server that failed at once says why in the same answer.
 	ftResult start(const Json& arguments, const std::string& base) {
@@ -316,11 +417,13 @@ namespace {
 		jobWatcher::launch(folder);
 		awaitStart(folder);
 		awaitEnding(folder, SETTLE);
+		if(callCancel::isAsked()) withdraw(folder);
+		callCancel::stopIfAsked();
 		const backgroundJob job = jobStore::load(folder).value_or(backgroundJob());
 		std::string state = stateText(job);
 		if(job.isRunning()) state = "running after " + runtimeOf(job);
 		const std::string pid = std::to_string(job.pid);
-		return withTail({"started job " + job.id + " (pid " + pid + "): " + job.display + "; " + state}, job,
+		return withTail({"started job " + job.id + " (pid " + pid + "): " + shownCommand(job) + "; " + state}, job,
 			job.id + "\t" + pid + "\n");
 	}
 
@@ -348,7 +451,7 @@ namespace {
 		std::string data;
 		Strings logs;
 		for(const backgroundJob& job : listed) {
-			lines.push_back(job.id + "  " + stateText(job) + "  " + job.display);
+			lines.push_back(job.id + "  " + stateText(job) + "  " + shownCommand(job));
 			for(const std::string& line : lastLines(job, 1)) lines.push_back("    > " + line);
 			data += recordOf(job);
 			logs.push_back(job.log());
@@ -359,19 +462,29 @@ namespace {
 	}
 
 	struct unreadOutput {
+		// As it was when its log was read.
+		backgroundJob job;
 		std::string text;
 		// The line a running job has not ended yet, which the next read gives again.
 		std::string unfinished;
 		long long skippedBytes = 0;
+		// Why the cursor could not be moved past the text, '' when it was.
+		std::string problem;
 	};
 
-	// The log's text since the last read, with the cursor moved past it.
-	unreadOutput takeUnread(const backgroundJob& job) {
+	// The log's text since the last read, with the cursor moved past it. Of two servers that read at once, the second
+	// waits and gets what came after the first; the job may have ended or been replaced meanwhile, so it is read again.
+	unreadOutput takeUnread(const backgroundJob& listed) {
+		const jobStore::lock lock;
+		const std::optional<backgroundJob> found = jobStore::load(listed.folder);
+		if(!found) fail("ft_job: job " + listed.id + " was forgotten by another call");
+		const backgroundJob& job = *found;
 		const std::string cursorFile = job.folder + "/cursor";
 		const long long size = files::size(job.log());
 		long long cursor = text::toInteger(files::read(cursorFile).value_or(""));
 		if(cursor > size) cursor = 0;
 		unreadOutput unread;
+		unread.job = job;
 		unread.skippedBytes = std::max(0LL, size - cursor - LOG_READ_CAP);
 		const long long start = cursor + unread.skippedBytes;
 		unread.text = files::readPart(job.log(), start, static_cast<std::size_t>(size - start)).value_or("");
@@ -382,16 +495,42 @@ namespace {
 		}
 		if(unread.text.empty()) return unread;
 		const std::string end = std::to_string(start + static_cast<long long>(unread.text.size()));
-		if(!files::write(cursorFile, end)) fail("ft_job: cannot write " + cursorFile + ": " + files::lastProblem());
+		if(!jobStore::writeWhole(cursorFile, end)) {
+			unread.problem = cursorFile + " cannot be written: " + files::lastProblem();
+		}
 		return unread;
+	}
+
+	std::string lastLinesNote(std::size_t shown, std::size_t total, const std::string& log) {
+		return "only the last " + std::to_string(shown) + " of " + quantity::of(total, "line", "lines")
+			+ " fit in this answer; " + log + " has the rest";
+	}
+
+	// The answer of a log with the last of its lines that fit, at least one. The total counts those not asked for too.
+	ftResult lastWithin(const ftResult& whole, std::size_t total, const std::string& log, std::size_t bytes) {
+		const Strings lines = text::split("\n", whole.body);
+		const std::size_t noteBytes = (ftResult::NOTE_PREFIX + lastLinesNote(total, total, log) + "\n").size();
+		const std::size_t besides = whole.text().size() - whole.body.size() + noteBytes;
+		const std::size_t room = bytes - std::min(bytes, besides);
+		std::size_t first = lines.size() - 1;
+		std::size_t used = lines[first].size();
+		while(first > 0 && used + lines[first - 1].size() + 1 <= room) {
+			first--;
+			used += lines[first].size() + 1;
+		}
+		ftResult shorter = whole;
+		shorter.body = text::join("\n", Strings(lines.begin() + static_cast<std::ptrdiff_t>(first), lines.end()));
+		shorter.notes.push_back(lastLinesNote(lines.size() - first, total, log));
+		return shorter;
 	}
 
 	// The lines since the last log call. The data is every one of them; the text shows the last of them, since the newest
 	// output is what a reader checks first.
-	ftResult readLog(const backgroundJob& job, const Json& arguments) {
+	ftResult readLog(const backgroundJob& listed, const Json& arguments) {
 		const std::size_t limit = static_cast<std::size_t>(std::max(1LL, givenValue::integer(arguments, "lines",
 			DEFAULT_LOG_LINES)));
-		const unreadOutput unread = takeUnread(job);
+		const unreadOutput unread = takeUnread(listed);
+		const backgroundJob& job = unread.job;
 		const Strings lines = textLines::of(unread.text);
 		if(lines.empty() && unread.unfinished.empty()) {
 			return ftResult::nothing("no new output from job " + job.id + " since the last read; " + stateText(job));
@@ -410,6 +549,14 @@ namespace {
 			result.notes.push_back("skipped " + byteSize::label(unread.skippedBytes) + " of older unread output; it is in "
 				+ job.log());
 		}
+		if(!unread.problem.empty()) {
+			result.notes.push_back("the next log shows these lines again, as " + unread.problem);
+		}
+		if(!lines.empty()) {
+			result.within = [whole = result, total = lines.size(), log = job.log()](std::size_t bytes) {
+				return lastWithin(whole, total, log, bytes);
+			};
+		}
 		if(lines.size() > limit) {
 			result.notes.push_back("showing the last " + std::to_string(limit) + " of them; " + job.log()
 				+ " has the rest");
@@ -417,10 +564,8 @@ namespace {
 		return result;
 	}
 
-	// The job's process and every process under it: a dev server's workers die with it.
-	Json::List treeOf(long long root) {
-		const Pids tree = procTable::treeOf(root);
-		return Json::List(tree.begin(), tree.end());
+	ftResult notRunning(const backgroundJob& job) {
+		return reply({"job " + job.id + " is not running: " + stateText(job)}, recordOf(job), {job.log()});
 	}
 
 	// Another server may have put a job in the place of a listed one, so each is read again under the lock.
@@ -482,20 +627,38 @@ ftResult jobTool::run(const Json& arguments) const {
 // ft_kill's answer for the job's processes is part of the reply: TERM, then KILL after the grace, and never ft
 // itself or its callers. A process left running is its exit 1, which the reply gives as well.
 ftResult jobTool::stop(const backgroundJob& job, const Json& arguments) const {
-	if(!job.isRunning()) {
-		return reply({"job " + job.id + " is not running: " + stateText(job)}, recordOf(job), {job.log()});
-	}
+	if(!job.isRunning()) return notRunning(job);
 	if(job.pid == 0) fail("ft_job: job " + job.id + " is being started by another call; stop it after that one");
 	const double grace = givenValue::real(arguments, "grace", DEFAULT_GRACE);
+	double killGrace = grace;
+	if(grace == 0) killGrace = LEAST_GRACE;
+	const jobSession session = sessionOf(job);
+	const Processes processes = processesOf(job, session);
+	if(processes.empty()) {
+		awaitEnding(job.folder, STOP_WAIT);
+		return notRunning(jobStore::load(job.folder).value_or(job));
+	}
+	const Pids pids = pidsOf(processes);
 	std::string signaled;
 	const std::optional<ftError> failure = failureOf([&]() {
-		signaled = text::trim(kill(Json::object({{"pids", treeOf(job.pid)}, {"grace", grace}})).text());
+		const Json::List given(pids.begin(), pids.end());
+		signaled = text::trim(kill(Json::object({{"pids", given}, {"grace", killGrace}})).text());
 	});
 	if(failure) signaled = failure->message;
 	awaitEnding(job.folder, grace + STOP_WAIT);
 	callCancel::stopIfAsked();
 	const backgroundJob stopped = jobStore::load(job.folder).value_or(job);
-	std::string sentence = "stopped job " + job.id + ": " + stateText(stopped) + ftReport::DONE;
-	if(stopped.isRunning()) sentence = "job " + job.id + " still runs after stop: " + stateText(stopped);
+	std::string sentence = "job " + job.id + " still runs after stop: " + stateText(stopped);
+	if(!stopped.isRunning()) {
+		Processes left;
+		waitUntil([&]() {
+			left = leftOf(processes, session);
+			return left.empty() || callCancel::isAsked();
+		}, CLEANUP_WAIT);
+		callCancel::stopIfAsked();
+		std::string ending = ftReport::DONE;
+		if(!left.empty()) ending = leftWords(left);
+		sentence = "stopped job " + job.id + ": " + stateText(stopped) + ending;
+	}
 	return reply({sentence, signaled}, recordOf(stopped), {job.log()});
 }

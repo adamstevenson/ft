@@ -10,14 +10,18 @@
 #include "ftReport.h"
 #include "hash.h"
 #include "jwtReport.h"
+#include "linkChain.h"
 #include "newFileMode.h"
+#include "pathKind.h"
 #include "pemReport.h"
 #include "regex.h"
+#include "replacementFile.h"
 #include "shownPath.h"
 #include "toolMentions.h"
 #include "wording.h"
 
 #include <algorithm>
+#include <cerrno>
 
 namespace {
 	constexpr std::size_t SHOWN_BYTES = 4000;
@@ -32,6 +36,8 @@ namespace {
 	const std::string CHARSET = "~^(latin|iso[-_ ]?8859|windows|cp\\d|utf|ascii$|mac|koi8)~i";
 	// An Authorization header with its token, or the header's value alone.
 	const std::string AUTHORIZATION = "~^(?:Authorization:\\s*)?(?:Bearer|Basic)\\s+(\\S+)$~i";
+	// Control characters that no text holds: all but tab, line breaks, form feed and the escape that colors begin with.
+	const std::string BINARY_CONTROL = "~[\\x00-\\x08\\x0B\\x0E-\\x1A\\x1C-\\x1F\\x7F]~";
 	// Formats that are described instead of turned into bytes.
 	const Strings DESCRIBED = {"jwt", "pem"};
 
@@ -59,13 +65,25 @@ namespace {
 		return steps;
 	}
 
+	// Renaming over a link would replace the link itself and orphan its target.
+	std::string withoutLink(const std::string& path) {
+		const std::string target = linkChain::followed(path);
+		if(!target.empty()) return target;
+		const linkChain chain = linkChain::of(path);
+		if(!chain.resolves()) fail(shownPath::of(path) + " " + chain.deadEndText() + "; nothing was written");
+		// Such as /dev/stdout on a pipe.
+		fail(shownPath::of(path) + " is a symlink to something without a path, which no file can replace; nothing was "
+			"written");
+	}
+
 	// Where the result goes.
 	class resultOutput {
 	public:
 		// target '' shows it.
-		resultOutput(std::string target, bool isForced) : target(std::move(target)) {
-			if(this->target.empty() || isForced || !files::exists(this->target)) return;
-			fail(shownPath::of(this->target) + " already exists; pass force to replace it");
+		resultOutput(std::string target, bool isForced) : target(std::move(target)), isForced(isForced) {
+			if(!isFile()) return;
+			place = withoutLink(this->target);
+			if(!isForced && files::exists(place)) refuseStanding();
 		}
 
 		bool isFile() const { return !target.empty(); }
@@ -78,10 +96,42 @@ namespace {
 		}
 
 	private:
+		// As given, which messages name.
 		std::string target;
+		// Where a link given as the target leads, else the target.
+		std::string place;
+		bool isForced;
+
+		[[noreturn]] void refuseStanding() const {
+			fail(shownPath::of(target) + " already exists; pass force to replace it");
+		}
+
+		// Decoding takes its time, and a file made meanwhile must not be lost.
+		void create(const std::string& bytes) const {
+			const std::string shown = shownPath::of(target);
+			replacementFile file(place, standingFile::refused);
+			if(file.path().empty()) fail("cannot create a temp file next to " + shown + ": " + files::lastProblem());
+			if(!file.append(bytes)) fail("cannot write: " + shown + ": " + files::lastProblem());
+			if(file.install(newFileMode::allowed(NEW_FILE_MODE))) return;
+			if(errno == EEXIST) refuseStanding();
+			fail("cannot create: " + shown + ": " + files::lastProblem());
+		}
+
+		// Answers the note there is on the owner of the new file.
+		std::string replace(const std::string& bytes) const {
+			mode_t mode = newFileMode::allowed(NEW_FILE_MODE);
+			const std::optional<struct stat> there = files::status(place);
+			if(there && pathKind::isFile(*there)) mode = pathKind::modeOf(*there);
+			return atomicFile::write({place, target}, bytes, mode);
+		}
 
 		int write(const std::string& bytes, const std::string& opening) const {
-			const std::string note = atomicFile::write(target, bytes, newFileMode::allowed(NEW_FILE_MODE));
+			std::string note;
+			if(isForced) {
+				note = replace(bytes);
+			} else {
+				create(bytes);
+			}
 			ftReport::verdict(opening + ": " + quantity::of(bytes.size(), "byte", "bytes")
 				+ " written to " + shownPath::of(target) + ftReport::DONE);
 			ftReport::file(target);
@@ -176,17 +226,29 @@ namespace {
 			bytes = text;
 		}
 		if(format.empty() && encodingFacts::ofBytes(input).isGuess()) {
+			if(regex::matches(BINARY_CONTROL, input)) {
+				return ftReport::noResult("this looks like binary data in no format ft can tell; pass as: " + formatNames());
+			}
 			return ftReport::noResult("this is plain text in a charset other than UTF-8, not " + formatNames() + charsetWords());
 		}
 		if(format.empty()) return ftReport::noResult("could not tell how this text is encoded; pass as: " + formatNames());
 		std::string words = format;
 		bytes = encodedText::decode(bytes, format);
 		const std::string packing = compression::formatIn(bytes);
+		std::string note;
 		if(!packing.empty()) {
-			bytes = encodedText::decode(bytes, packing);
-			words += ", then " + packing;
+			std::string unpacked;
+			// The first bytes alone may be an accident.
+			if(failureOf([&]() { unpacked = encodedText::decode(bytes, packing); })) {
+				note = "the bytes begin like " + packing + " but do not unpack as it, so they are given as they are";
+			} else {
+				bytes = std::move(unpacked);
+				words += ", then " + packing;
+			}
 		}
-		return output.give(bytes, "decoded " + words + " (" + AUTO_DETECTED + ")");
+		const int exit = output.give(bytes, "decoded " + words + " (" + AUTO_DETECTED + ")");
+		ftReport::note(note);
+		return exit;
 	}
 
 	std::string inputOf(const Strings& positional, const std::string& file) {

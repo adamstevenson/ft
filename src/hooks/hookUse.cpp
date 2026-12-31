@@ -9,8 +9,9 @@
 #include <algorithm>
 
 namespace {
-	// A command in the words of a command: one that is this far in is taken for other work.
-	constexpr int MOST_LEVELS = 20;
+	// A command and those in its words, which are read again for each eval or shell around them: twice as often with every
+	// level. What is beyond that many is taken for other work.
+	constexpr int MOST_TEXTS = 100;
 
 	// What stands around the call of a hook without doing any work of its own, and runs none of the words it is given.
 	const Strings HELPING = {"", "cd", "exit", "true", "false", ":", "test", "[", "[[", "set", "export", "fi", "}",
@@ -21,6 +22,15 @@ namespace {
 	// A command may name the program with its folder.
 	bool isSameWord(const std::string& word, const std::string& known) {
 		return word == known || files::nameOf(word) == known;
+	}
+
+	// Whether the word is what the call runs, directly or as the script of a php.
+	bool isRunBy(const bashReading& reading, const shellCall& call, const Strings& words, std::size_t index) {
+		if(index == call.program) return true;
+		if(index < call.program || !regex::matches(R"(~^php[\d.]*\z~)", reading.programOf(call))) return false;
+		const auto first = words.begin();
+		return std::all_of(first + static_cast<std::ptrdiff_t>(call.program) + 1, first + static_cast<std::ptrdiff_t>(index),
+			[](const std::string& word) { return text::startsWith(word, "-"); });
 	}
 
 	// The command that a call hands to a shell, with eval or with -c, '' for none.
@@ -82,19 +92,23 @@ namespace {
 
 hookUse hookUse::of(const std::string& command, const Strings& known) {
 	hookUse use;
-	use.read(command, known, 0);
+	use.read(command, known);
 	return use;
 }
 
-void hookUse::read(const std::string& command, const Strings& known, int level) {
+void hookUse::read(const std::string& command, const Strings& known) {
+	if(textsRead == MOST_TEXTS) {
+		doesMore = true;
+		return;
+	}
+	textsRead++;
 	const bashReading reading(command);
-	if(!reading.isWhole() || level == MOST_LEVELS) doesMore = true;
-	if(level == MOST_LEVELS) return;
+	if(!reading.isWhole()) doesMore = true;
 	for(const shellCall& call : reading.calls()) {
 		if(isWritingFile(reading, call)) doesMore = true;
 		const std::string inner = innerCommand(reading, call);
 		if(!inner.empty()) {
-			read(inner, known, level + 1);
+			read(inner, known);
 		} else if(!isHelping(reading, call)) {
 			note(reading, call, known);
 		}
@@ -111,6 +125,7 @@ void hookUse::note(const bashReading& reading, const shellCall& call, const Stri
 		auto program = found.begin();
 		if(isBehindProgram && program != values.begin()) program--;
 		runsOne = true;
+		if(!isRunBy(reading, call, values, static_cast<std::size_t>(program - values.begin()))) doesMore = true;
 		programs.push_back(*program);
 		const auto first = values.begin() + static_cast<std::ptrdiff_t>(call.program);
 		if(words.empty()) words = Strings(std::min(first, program), values.end());

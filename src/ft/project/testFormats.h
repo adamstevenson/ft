@@ -22,7 +22,7 @@ struct testTally {
 	// Where none failed, a line that tells of failures all the same, '' for none.
 	std::string uncounted = "";
 
-	// Of PHPUnit, jest, vitest, mocha, node --test and TAP, or of plain "N passed, N failed" when the lines hold a
+	// Of PHPUnit, jest, vitest, mocha, node --test and TAP, or of plain "N passed, N failed" when the output holds a
 	// summary of none of those; nothing when they hold none at all. Several runs in one output are added up.
-	static std::optional<testTally> of(const Strings& lines);
+	static std::optional<testTally> of(const Strings& printed);
 };

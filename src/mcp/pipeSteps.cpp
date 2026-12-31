@@ -40,6 +40,12 @@ namespace {
 		if(step.tool == nullptr) fail(step.label() + ": there is no ft_" + step.name);
 	}
 
+	// A filter that is null is one not given, as it is for a direct call.
+	void dropNullFilter(pipeStep& step) {
+		if(!std::as_const(step.arguments)[outputFilter::PARAMETER].isNull()) return;
+		step.arguments.fields().erase(outputFilter::PARAMETER);
+	}
+
 	// show (a content range), mv and cp (the sources) have a from of their own. On their steps from reads a saved
 	// output only when it names one an earlier step saved; otherwise it is the tool's.
 	void readFrom(pipeStep& step, const Strings& saved) {
@@ -205,6 +211,7 @@ namespace {
 
 	void readStep(pipeStep& step, const toolTable& tools, const Strings& saved, const Strings& read) {
 		readTool(step, tools);
+		dropNullFilter(step);
 		readFrom(step, saved);
 		readStdin(step, saved);
 		checkInnerStdin(step, saved);

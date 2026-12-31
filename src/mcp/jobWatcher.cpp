@@ -14,16 +14,79 @@
 #include <unistd.h>
 
 namespace {
+	// How long a watcher tries to record an ending, and the pause between two tries.
+	constexpr double RECORD_SECONDS = 10;
+	constexpr double RETRY_SECONDS = 0.1;
+	const std::string LOG = "/output.log";
+	const std::string NO_WATCHER = "ft_job: could not start the watcher";
+
 	int openLog(const std::string& folder) {
-		return ::open((folder + "/output.log").c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+		return ::open((folder + LOG).c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
 	}
 
-	// Starts the work with no input and its output going to the job's log.
+	// Starts the work with no input and its output going to the job's log. Below 0 when it cannot, the reason in
+	// files::lastProblem().
 	pid_t startLogged(const std::string& folder, const std::function<int()>& work) {
 		const openDescriptor none(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+		if(none.get() < 0) {
+			files::setSystemProblem();
+			return -1;
+		}
 		const openDescriptor log(openLog(folder));
-		if(none.get() < 0 || log.get() < 0) return -1;
+		if(log.get() < 0) {
+			files::setSystemProblem();
+			return -1;
+		}
 		return process::start({none.get(), log.get(), log.get()}, work);
+	}
+
+	// The exit code for a program that errno says could not be started.
+	int exitOfProblem() {
+		if(errno == ENOENT) return exitStatus::NOT_FOUND;
+		return exitStatus::NOT_STARTED;
+	}
+
+	// Says in the job's log why its watcher did not start; the exit code.
+	int notWatched(const std::string& reason) {
+		console::err(NO_WATCHER + ": " + reason + "\n");
+		return exitStatus::NOT_STARTED;
+	}
+
+	// Starts the watcher in a process that nobody waits for. 0 once it runs, else an exit code, the reason in the log.
+	int startWatcher(const std::string& folder) {
+		int ends[2];
+		if(::pipe(ends) != 0) {
+			files::setSystemProblem();
+			return notWatched(files::lastProblem());
+		}
+		const openDescriptor heard(ends[0]);
+		openDescriptor told(ends[1]);
+		// The watcher's program closes them as it starts, so an end without a word is success.
+		process::keepToSelf(heard.get());
+		process::keepToSelf(told.get());
+		const pid_t watcher = ::fork();
+		if(watcher < 0) {
+			files::setSystemProblem();
+			return notWatched(files::lastProblem());
+		}
+		if(watcher == 0) {
+			process::become(process::ownPath(), {jobWatcher::ARGUMENT, folder});
+			const char exit = static_cast<char>(exitOfProblem());
+			notWatched("cannot run " + process::ownPath() + ": " + files::lastProblem());
+			if(::write(told.get(), &exit, 1) != 1) return FT_ERROR;
+			return exit;
+		}
+		told.close();
+		char exit = 0;
+		while(::read(heard.get(), &exit, 1) < 0 && errno == EINTR) {}
+		return exit;
+	}
+
+	// The last line of the job's log, which holds nothing yet but why the watcher did not start.
+	std::string reasonInLog(const std::string& folder) {
+		const std::string log = text::trimRight(files::read(folder + LOG).value_or(""));
+		if(log.empty()) return NO_WATCHER + "; " + folder + LOG + " does not say why";
+		return log.substr(log.rfind('\n') + 1);
 	}
 
 	// Says in the job's log why it did not start; the exit code.
@@ -43,8 +106,7 @@ namespace {
 		const std::string program = command[0];
 		command.erase(command.begin());
 		process::become(program, command);
-		int exit = exitStatus::NOT_STARTED;
-		if(errno == ENOENT) exit = exitStatus::NOT_FOUND;
+		const int exit = exitOfProblem();
 		return notStarted(job, files::lastProblem(), exit);
 	}
 
@@ -56,9 +118,30 @@ namespace {
 	}
 
 	// A write that fails is said in the job's log, the one place a watcher is heard.
-	bool record(const std::string& file, const std::string& content) {
-		if(jobStore::writeWhole(file, content)) return true;
+	void sayUnwritten(const std::string& file) {
 		console::err("ft_job: cannot write " + file + ": " + files::lastProblem() + "\n");
+	}
+
+	// Whether another folder has the name of the one opened: a job found gone may be forgotten and its name given to a new
+	// one while its watcher still tries to record how it ended.
+	bool isReplaced(const openDescriptor& opened, const std::string& folder) {
+		struct stat own = {};
+		const std::optional<struct stat> named = files::status(folder);
+		if(!named || ::fstat(opened.get(), &own) != 0) return false;
+		return named->st_dev != own.st_dev || named->st_ino != own.st_ino;
+	}
+
+	// Tried for some seconds, as nobody else can tell how the job ended.
+	bool recordEnding(const openDescriptor& opened, const std::string& folder, const process::ending& ended) {
+		const backgroundJob::ending ending = {ended.exit, ended.signal, wallClock::preciseNow()};
+		while(!isReplaced(opened, folder)) {
+			if(jobStore::writeEnding(folder, ending)) return true;
+			if(wallClock::preciseNow() >= ending.at + RECORD_SECONDS) {
+				sayUnwritten(folder + "/ended.json");
+				return false;
+			}
+			wallClock::sleep(RETRY_SECONDS);
+		}
 		return false;
 	}
 }
@@ -67,24 +150,44 @@ namespace {
 void jobWatcher::launch(const std::string& folder) {
 	const pid_t starter = startLogged(folder, [&]() {
 		::setsid();
-		if(::fork() != 0) return 0;
-		process::become(process::ownPath(), {ARGUMENT, folder});
-		return exitStatus::NOT_FOUND;
+		return startWatcher(folder);
 	});
-	if(starter < 0) fail("ft_job: could not start the watcher");
-	process::endOf(starter);
+	process::ending ending = {exitStatus::NOT_STARTED, 0};
+	std::string reason = NO_WATCHER + ": " + files::lastProblem();
+	if(starter >= 0) {
+		ending = process::endOf(starter);
+		// Below 0 the system does not say, and the watcher may well run.
+		if(ending.exit <= 0) return;
+		reason = reasonInLog(folder);
+	}
+	// Without an ending the job would count as one that is starting, and hold its name.
+	if(!jobStore::writeEnding(folder, {ending.exit, ending.signal, wallClock::preciseNow()})) {
+		reason += "; nor could that be recorded: " + files::lastProblem();
+	}
+	fail(reason);
 }
 
 int jobWatcher::watch(const std::string& folder) {
+	const openDescriptor opened(::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 	const Json job = Json::parse(files::read(folder + "/job.json").value_or("")).value;
-	if(!job.isObject()) return FT_ERROR;
+	if(opened.get() < 0 || !job.isObject()) {
+		console::err("ft_job: cannot read the job in " + folder + "\n");
+		return FT_ERROR;
+	}
+	jobStore::reserveEnding(folder);
 	const pid_t child = startLogged(folder, [&]() { return becomeJob(job); });
-	if(child < 0) return FT_ERROR;
-	const bool isPidWritten = record(folder + "/pid", identityOf(child));
-	const process::ending ending = process::endOf(child);
-	const Json ended = Json::object({{"exit", ending.exit}, {"signal", ending.signal},
-		{"ended", wallClock::preciseNow()}});
-	const bool isEndWritten = record(folder + "/ended.json", ended.plain());
+	if(child < 0) {
+		console::err("ft_job: could not start " + job["display"].text() + ": " + files::lastProblem() + "\n");
+		recordEnding(opened, folder, {exitStatus::NOT_STARTED, 0});
+		return FT_ERROR;
+	}
+	const bool isPidWritten = jobStore::writeWhole(folder + "/pid", identityOf(child));
+	if(!isPidWritten) {
+		sayUnwritten(folder + "/pid");
+		console::err("ft_job: ended " + job["display"].text() + ", as no call could stop it without its pid\n");
+		procTable::stopTree(child);
+	}
+	const bool isEndWritten = recordEnding(opened, folder, process::endOf(child));
 	if(isPidWritten && isEndWritten) return FT_OK;
 	return FT_ERROR;
 }

@@ -1,6 +1,7 @@
 #include "shellCommand.h"
 
 #include "bashReading.h"
+#include "files.h"
 #include "hookSettings.h"
 #include "process.h"
 #include "regex.h"
@@ -10,6 +11,26 @@
 namespace {
 	// Programs that hand on what they read and run nothing of it.
 	const Strings PASSING = {"cat", "sed", "envsubst", "tr", "base64", "gzip"};
+
+	// Programs that print what they work out from their input and not that input itself, when the words behind them, a
+	// line each and less their quotes, match. Both are patterns.
+	struct inputReader {
+		std::string program;
+		std::string words;
+	};
+
+	const std::vector<inputReader>& inputReaders() {
+		// The here-doc is the code only when no script, code or module is named, as in run.py, perl -pe 1 and python -m
+		// json.tool: those get it as data. A variable may hold one of them. What follows a - is for the code.
+		static const std::string READS_CODE = R"(~\A(?:-d\n[^\n$`]*=[^\n$`]*\n)"
+			R"(|(?!-[a-zA-Z0-9]*[cefmnprBEFR]|--(?:eval|print|run|process))-[^\n$`]+\n)*+(?:-\n.*)?\z~s)";
+		static const std::vector<inputReader> READERS = {
+			{R"(~^(?:python(?:[23](?:\.\d+)?)?|php[\d.]*|node|ruby|perl|lua|Rscript)\z~)", READS_CODE},
+			{R"(~^(?:psql|mysql|mariadb|sqlite3|duckdb|mongosh|sqlplus|sqlcmd)\z~)", "~~"},
+			{R"(~^curl\z~)", R"(~\A(?!.*file:)~si)"},
+		};
+		return READERS;
+	}
 
 	// Pieces to leave out of a command.
 	class cutting {
@@ -148,6 +169,44 @@ namespace {
 		}
 	}
 
+	// Whether it reads its input and prints nothing of it. xargs keeps the input for itself.
+	bool isKeepingInput(const bashReading& reading, const shellCall& call) {
+		const std::string program = reading.programOf(call);
+		const auto known = std::ranges::find_if(inputReaders(),
+			[&](const inputReader& reader) { return regex::matches(reader.program, program); });
+		if(!call.isWhole || known == inputReaders().end()) return false;
+		const Strings words = reading.valuesOf(call);
+		const auto behindProgram = words.begin() + static_cast<std::ptrdiff_t>(call.program) + 1;
+		const bool isBehindXargs = std::any_of(words.begin(), behindProgram,
+			[](const std::string& word) { return files::nameOf(word) == "xargs"; });
+		if(isBehindXargs) return false;
+		std::string lines;
+		std::for_each(behindProgram, words.end(), [&](const std::string& word) { lines += word + "\n"; });
+		return regex::matches(known->words, lines);
+	}
+
+	void cutOpeners(cutting& cuts, const shellCall& call) {
+		for(const std::size_t index : call.hereDocs) {
+			const hereDoc& read = cuts.reading.hereDocs()[index];
+			if(read.isEnded) cuts.cut(read.opener);
+		}
+	}
+
+	// The text of a word in double quotes as a shell gets it, when it has escapes, nothing in it is expanded and '...' can
+	// hold it.
+	std::optional<std::string> escapedText(std::string_view word) {
+		if(!text::contains(word, "\\")) return std::nullopt;
+		if(!regex::matches(R"(~^"(?:[^"\\$`']++|\\[^\n'])*+"\z~)", word)) return std::nullopt;
+		std::string text;
+		const std::size_t end = word.size() - 1;
+		for(std::size_t index = 1; index < end; index++) {
+			const bool isEscape = word[index] == '\\' && regex::matches(R"(~^["\\$`]~)", word.substr(index + 1, 1));
+			if(isEscape) index++;
+			text += word[index];
+		}
+		return text;
+	}
+
 	// The index of the last word that names a search, the number of the words for a call that is none.
 	std::size_t searchIndex(const bashReading& reading, const shellCall& call) {
 		static const std::string SEARCH = "~^(?:(?:[bx]?z)?[efu]?grep|rg|ug)\\z~";
@@ -199,6 +258,21 @@ std::string shellCommand::withoutShownNames(const std::string& command) {
 	return cuts.rest(command);
 }
 
+std::string shellCommand::withPlainShellTexts(const std::string& command) {
+	const bashReading reading(command);
+	std::vector<textSpan> texts = reading.textsForShells();
+	std::ranges::sort(texts, {}, &textSpan::start);
+	std::string written;
+	std::size_t from = 0;
+	for(const textSpan& text : texts) {
+		const std::optional<std::string> plain = escapedText(reading.textOf(text));
+		if(!plain) continue;
+		written += command.substr(from, text.start - from) + "'" + *plain + "'";
+		from = text.end;
+	}
+	return written + command.substr(from);
+}
+
 std::string shellCommand::withoutComments(const std::string& command) {
 	const bashReading reading(command);
 	cutting cuts(reading);
@@ -239,6 +313,22 @@ std::string shellCommand::withoutSearches(const std::string& command) {
 	for(const shellCall& call : reading.calls()) {
 		const std::size_t index = searchIndex(reading, call);
 		if(call.isWhole && index < call.words.size()) cuts.cutBehind(call, index, stayingIn(reading, call));
+	}
+	return cuts.rest(command);
+}
+
+std::string shellCommand::withoutProgramInput(const std::string& command) {
+	const bashReading reading(command);
+	cutting cuts(reading);
+	for(const shellCall& call : reading.calls()) {
+		if(!isKeepingInput(reading, call)) continue;
+		cutOpeners(cuts, call);
+		std::optional<std::size_t> before = call.previous;
+		while(before && isPassing(reading, reading.calls()[*before])
+			&& reading.programOf(reading.calls()[*before]) == "cat") {
+			cutOpeners(cuts, reading.calls()[*before]);
+			before = reading.calls()[*before].previous;
+		}
 	}
 	return cuts.rest(command);
 }

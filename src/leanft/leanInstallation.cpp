@@ -50,8 +50,8 @@ namespace {
 		return command;
 	}
 
-	leanChoices choicesIn(const Json& record, const claudeSettings& settings, const std::string& agentFile) {
-		const Strings checkWords = leanHooks::wordsOf(checkCommandIn(settings, agentFile));
+	leanChoices choicesIn(const Json& record, const std::string& checkCommand, const std::string& agentFile) {
+		const Strings checkWords = leanHooks::wordsOf(checkCommand);
 		leanChoices choices;
 		choices.model = record["model"].text();
 		choices.check = record["check"].text();
@@ -91,8 +91,9 @@ Strings leanHooks::wordsOf(const std::string& command) {
 
 leanInstallation::leanInstallation(const claudeFolder& folder)
 	: folder(folder), settings(folder.settings(), "leanft"), agentText(contentOf(agentPath())),
-		agentTextBefore(agentText), record(recordIn(recordPath())), recordBefore(record) {
-	choices = choicesIn(std::as_const(record), settings, agentText.value_or(""));
+		agentTextBefore(agentText), record(recordIn(recordPath())), recordBefore(record),
+		checkCommandBefore(checkCommandIn(settings, agentText.value_or(""))) {
+	choices = choicesIn(std::as_const(record), checkCommandBefore, agentText.value_or(""));
 }
 
 bool leanInstallation::hasHelper() const {
@@ -152,7 +153,10 @@ bool leanInstallation::holdsAdditions() const {
 std::string leanInstallation::writer() const {
 	const Strings called = leanHooks::useIn(leanAgent::checkCommandOf(agentTextBefore.value_or(""))).programs;
 	if(!called.empty()) return called.front();
-	return recordBefore["program"].text();
+	if(recordBefore.has("program")) return recordBefore["program"].text();
+	const Strings calledByHook = leanHooks::useIn(checkCommandBefore).programs;
+	if(calledByHook.empty()) return "";
+	return calledByHook.front();
 }
 
 void leanInstallation::forget() {

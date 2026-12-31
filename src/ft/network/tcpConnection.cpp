@@ -26,19 +26,36 @@ namespace {
 
 	using socketAddresses = std::unique_ptr<addrinfo, releaseAddresses>;
 
-	// Every address of the host, for sockets of one kind; none when it does not resolve.
-	socketAddresses addressesOf(const std::string& host, int port, int kind) {
+	struct hostLookup {
+		// None when the lookup failed.
+		socketAddresses addresses;
+		// What getaddrinfo returned.
+		int code = 0;
+	};
+
+	// Every address of the host, for sockets of one kind.
+	hostLookup addressesOf(const std::string& host, int port, int kind) {
 		addrinfo wanted = {};
 		wanted.ai_socktype = kind;
 		addrinfo* found = nullptr;
-		if(::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &wanted, &found) != 0) return nullptr;
-		return socketAddresses(found);
+		const int code = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &wanted, &found);
+		if(code != 0) return {nullptr, code};
+		return {socketAddresses(found), 0};
 	}
 
 	int countOf(const socketAddresses& addresses) {
 		int count = 0;
 		for(const addrinfo* address = addresses.get(); address != nullptr; address = address->ai_next) count++;
 		return count;
+	}
+
+	// "127.0.0.1", "::1".
+	std::string numericText(const addrinfo& address) {
+		char shown[NI_MAXHOST] = "";
+		const int code = ::getnameinfo(address.ai_addr, address.ai_addrlen, shown, sizeof(shown), nullptr, 0,
+			NI_NUMERICHOST);
+		if(code != 0) return "an address";
+		return shown;
 	}
 
 	// A socket whose calls return at once, so a silent host cannot hold them past the deadline.
@@ -71,11 +88,15 @@ namespace {
 		return problem;
 	}
 
-	networkAttempt failedAttempt(int problem, int timeoutSeconds, long long milliseconds) {
+	// Whether this machine has no way to the address, as to every IPv6 address where IPv6 is off.
+	bool isUnrouted(int problem) {
+		return problem == ENETUNREACH || problem == EHOSTUNREACH || problem == EAFNOSUPPORT || problem == EADDRNOTAVAIL;
+	}
+
+	// waited stands after "timed out": " after 3s", or ''.
+	networkAttempt failedAttempt(int problem, const std::string& waited, long long milliseconds) {
 		if(problem == ECONNREFUSED) return {"refused", "refused the connection", milliseconds, {}};
-		if(problem == ETIMEDOUT) {
-			return {"timed-out", "timed out after " + std::to_string(timeoutSeconds) + "s", milliseconds, {}};
-		}
+		if(problem == ETIMEDOUT) return {"timed-out", "timed out" + waited, milliseconds, {}};
 		if(problem == EHOSTUNREACH) return {"no-route", "is unreachable: no route to host", milliseconds, {}};
 		if(problem == ENETUNREACH) return {"unreachable", "is unreachable: no route to its network", milliseconds, {}};
 		return {"failed", std::string("could not be reached: ") + std::strerror(problem), milliseconds, {}};
@@ -88,29 +109,54 @@ namespace {
 
 networkAttempt tcpConnection::open(const std::string& host, int port, int timeoutSeconds) {
 	const double started = wallClock::preciseNow();
-	const socketAddresses addresses = addressesOf(host, port, SOCK_STREAM);
-	if(!addresses) return {"unresolved", "does not resolve", duration::millisecondsSince(started), {}};
-	int problem = 0;
+	const auto [addresses, code] = addressesOf(host, port, SOCK_STREAM);
+	if(!addresses) return {"unresolved", lookupProblem(code), duration::millisecondsSince(started), {}};
+	const double lookedUp = wallClock::preciseNow();
+	std::vector<addressFailure> failures;
 	int untried = countOf(addresses);
 	for(const addrinfo* address = addresses.get(); address != nullptr; address = address->ai_next) {
 		const double now = wallClock::preciseNow();
 		// A silent address leaves the others their share of the time.
-		const double deadline = now + (started + timeoutSeconds - now) / untried--;
+		const double deadline = now + (lookedUp + timeoutSeconds - now) / untried--;
 		openSocket socket = socketFor(*address);
-		problem = errno;
-		if(!socket.isOpen()) continue;
-		problem = connectBefore(socket.descriptor(), *address, deadline);
-		if(problem != 0) continue;
+		int problem = errno;
+		if(socket.isOpen()) problem = connectBefore(socket.descriptor(), *address, deadline);
+		if(!socket.isOpen() || problem != 0) {
+			failures.push_back({numericText(*address), problem});
+			continue;
+		}
 		const long long milliseconds = duration::millisecondsSince(started);
 		return {"connected", "connected in " + std::to_string(milliseconds) + " ms", milliseconds, std::move(socket)};
 	}
-	return failedAttempt(problem, timeoutSeconds, duration::millisecondsSince(started));
+	return failed(std::move(failures), timeoutSeconds, duration::millisecondsSince(started));
+}
+
+networkAttempt tcpConnection::failed(std::vector<addressFailure> failures, int timeoutSeconds, long long milliseconds) {
+	std::stable_partition(failures.begin(), failures.end(),
+		[](const addressFailure& failure) { return !isUnrouted(failure.problem); });
+	const int first = failures.front().problem;
+	networkAttempt attempt = failedAttempt(first, " after " + std::to_string(timeoutSeconds) + "s", milliseconds);
+	const bool isCommon = std::all_of(failures.begin(), failures.end(),
+		[first](const addressFailure& failure) { return failure.problem == first; });
+	if(isCommon) return attempt;
+	Strings each;
+	for(const auto& [address, problem] : failures) {
+		// An address that timed out had a share of the time only.
+		each.push_back(address + " " + failedAttempt(problem, "", milliseconds).text);
+	}
+	attempt.text = "could not be reached: " + briefList::of(each);
+	return attempt;
+}
+
+std::string tcpConnection::lookupProblem(int code) {
+	if(code == EAI_AGAIN || code == EAI_FAIL) return std::string("could not be looked up: ") + ::gai_strerror(code);
+	return "does not resolve";
 }
 
 networkAttempt udpExchange::with(const std::string& host, int port, const std::string& payload, int timeoutSeconds) {
 	const double started = wallClock::preciseNow();
-	const socketAddresses address = addressesOf(host, port, SOCK_DGRAM);
-	if(!address) return unsent("the host does not resolve", started);
+	const auto [address, code] = addressesOf(host, port, SOCK_DGRAM);
+	if(!address) return unsent("the host " + tcpConnection::lookupProblem(code), started);
 	const openSocket socket = socketFor(*address);
 	if(!socket.isOpen()) return unsent(std::strerror(errno), started);
 	if(::connect(socket.descriptor(), address->ai_addr, address->ai_addrlen) != 0) {
@@ -143,7 +189,7 @@ networkAttempt udpExchange::with(const std::string& host, int port, const std::s
 bool localAddresses::holds(const std::string& address) {
 	if(address == "0.0.0.0" || address == "::") return false;
 	if(text::startsWith(address, "127.") || address == "::1") return true;
-	const socketAddresses own = addressesOf(address, 0, SOCK_DGRAM);
+	const socketAddresses own = addressesOf(address, 0, SOCK_DGRAM).addresses;
 	if(!own) return false;
 	const openSocket socket = socketFor(*own);
 	return ::bind(socket.descriptor(), own->ai_addr, own->ai_addrlen) == 0;

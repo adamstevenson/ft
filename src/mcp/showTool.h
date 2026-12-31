@@ -4,6 +4,7 @@
 #include "text.h"
 
 #include <deque>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -28,7 +29,15 @@ private:
 	std::deque<std::string> paths;
 };
 
-// ft_show: one file, several files, or several reads each with its own range, block, span or map, in one result.
+// One read of a call that makes several, and what a refusal calls it: the entry of the call that asked for it, "reads[0]",
+// "files[2]" or "file", with the file ("reads[0]: src/b.php") when that entry is a glob of several.
+struct labelledRead {
+	std::string label;
+	Json read;
+};
+
+// ft_show: one file, several files, or several reads each with its own range, block, span or map, in one result. One
+// object serves the session and may answer several calls at once.
 class showTool {
 public:
 	// The line printed between the reads of one reads=[...] call.
@@ -44,33 +53,46 @@ public:
 	ftResult run(const Json& arguments);
 
 private:
+	// What belongs to one call, made for it and handed on.
+	struct oneCall {
+		// What its paths print relative to.
+		std::string shownBase;
+		// The files it reads.
+		Strings files;
+		// The same by the log they could belong to, so a read's note on the rotations of its log leaves out those the same
+		// call reads.
+		std::unordered_map<std::string, Strings> logs;
+
+		void take(const Strings& paths);
+		std::string shownPathOf(const std::string& path) const;
+		// The ft_diff call that compares the two.
+		std::string diffCall(std::string file, std::string against) const;
+		// The notes on files of the call that share a name.
+		Strings sameNamedNotes() const;
+	};
+
 	Json parameters;
+	// Held for each look at the session's state below and each change of it, never while ft runs.
+	std::mutex guard;
 	shownConfigs configs;
 	// The pairs of versions this session has been told how to compare.
 	std::set<std::set<std::string>> versionsNoted;
 	// Whether this session has been told how to get the content a map leaves out.
 	bool isMapNoteGiven = false;
-	// What the paths of the call being answered print relative to.
-	std::string shownBase;
-	// The files of the call being answered.
-	Strings callFiles;
-	// The same by the log they could belong to, so a read's note on the rotations of its log leaves out those the same
-	// call reads.
-	std::unordered_map<std::string, Strings> callLogs;
 
-	void takeCallFiles(const Strings& paths);
-	ftResult readFiles(const Json& arguments);
-	ftResult readReads(const Json& arguments);
-	ftResult readEach(const std::string& list, const Json::List& reads, const Json& arguments,
+	ftResult readFiles(oneCall& call, const Json& arguments);
+	// given are the arguments as they came, before file and files were made one list.
+	ftResult readReads(oneCall& call, const Json& arguments, const Json& given);
+	ftResult readEach(const oneCall& call, const std::vector<labelledRead>& reads, const Json& arguments,
 		const std::string& delimiter);
-	ftResult readOne(const Json& arguments);
-	ftResult mapOf(const std::string& path);
-	ftResult readPart(const Strings& command) const;
-	Strings readCommand(const Json& arguments, const std::string& path) const;
-	// The notes on files the call read that share a name.
-	Strings sameNamedNotes() const;
-	// The note on a settings file read earlier in the session whose name differs only in its numbers, said once a pair.
-	void noteOtherVersion(ftResult& result, const std::string& path);
-	std::string diffCall(std::string file, std::string against) const;
-	std::string shownPathOf(const std::string& path) const;
+	ftResult readOne(const oneCall& call, const Json& arguments);
+	ftResult mapOf(const oneCall& call, const std::string& path);
+	ftResult readPart(const oneCall& call, const Strings& command) const;
+	Strings readCommand(const oneCall& call, const Json& arguments, const std::string& path);
+	Strings configsNamedLike(const std::string& path);
+	// Remembers a settings file as read, with a note on one read earlier in the session whose name differs only in its
+	// numbers, said once a pair.
+	void noteOtherVersion(const oneCall& call, ftResult& result, const std::string& path);
+	// Remembers the file; the one to note beside it, '' for none.
+	std::string otherVersionToNote(const oneCall& call, const std::string& path);
 };

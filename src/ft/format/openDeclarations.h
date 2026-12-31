@@ -39,10 +39,11 @@ private:
 class initializerReader {
 public:
 	void take(char character);
-	// Whether the list between the parameters and the body has begun and the body has not.
-	bool isInList() const { return isReading; }
+	// Whether the list between the parameters and the body has begun and the body has not. The statements of a lambda
+	// in it are none of its values.
+	bool isInList() const { return isReading && lambdaBraces == 0; }
 	// Whether the character taken last belongs to a value in braces.
-	bool isInValue() const { return valueBraces > 0; }
+	bool isInValue() const { return valueBraces > 0 && (lambdaBraces == 0 || valueBraces == lambdaBraces); }
 	bool operator==(const initializerReader&) const = default;
 
 private:
@@ -52,9 +53,17 @@ private:
 	int colons = 0;
 	long long parentheses = 0;
 	long long valueBraces = 0;
+	// Of the value braces those open inside the body of a lambda, that of the body included, 0 outside one.
+	long long lambdaBraces = 0;
+	// Whether a [...] that starts a value has come and the { of the lambda has not, and the brackets open since.
+	bool isInLambdaHeader = false;
+	long long headerBrackets = 0;
 	char last = '\0';
 
 	void readName(char character);
+	void readValue(char character, bool opensLambda);
+	// Takes a character that may belong to the header of a lambda, and tells whether it opens the body.
+	bool endsLambdaHeader(char character, char before);
 };
 
 // The declarations sharedReading has open in a language with braces. Each ends where its own braces and parentheses are

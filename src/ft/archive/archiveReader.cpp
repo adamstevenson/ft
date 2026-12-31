@@ -24,6 +24,16 @@ namespace {
 		fail("the archive holds " + what + " of " + quantity::readable(std::ssize(name), "byte", "bytes")
 			+ ", and ft reads names of at most " + quantity::readable(LONGEST_NAME, "byte", "bytes"));
 	}
+
+	// The index of the next file from there on, the number of entries when there is none.
+	std::size_t nextFile(const archiveEntries& entries, std::size_t index) {
+		while(index < entries.size() && entries[index].type != archiveEntry::kind::file) index++;
+		return index;
+	}
+
+	void requireUnchanged(bool isUnchanged) {
+		if(!isUnchanged) fail("the archive changed while it was read");
+	}
 }
 
 archiveEntry archiveEntry::make(const std::string& name, kind type, long long size, long long mode, long long mtime,
@@ -74,11 +84,11 @@ std::string archiveEntry::tidy(const std::string& name) {
 }
 
 void archiveReader::eachFileOf(const archiveEntries& known, const indexVisitor& visit) {
-	std::size_t index = 0;
-	eachFile([&](const archiveEntry&, byteStream& content) {
-		while(index < known.size() && known[index].type != archiveEntry::kind::file) index++;
-		if(index == known.size()) fail("the archive changed while it was read");
+	std::size_t index = nextFile(known, 0);
+	eachFile([&](const archiveEntry& entry, byteStream& content) {
+		requireUnchanged(index < known.size() && entry.name == known[index].name && entry.size == known[index].size);
 		visit(index, content);
-		index++;
+		index = nextFile(known, index + 1);
 	});
+	requireUnchanged(index == known.size());
 }

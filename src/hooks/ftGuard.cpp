@@ -198,11 +198,12 @@ namespace {
 	}
 
 	std::string refusalOf(const std::string& given) {
+		const std::string readable = shellCommand::withPlainShellTexts(given);
 		const std::string local = shellCommand::withoutRemoteWork(shellCommand::withoutComments(
-			shellCommand::withoutPayloads(shellCommand::withoutShownNames(given), installedFt())));
+			shellCommand::withoutPayloads(shellCommand::withoutShownNames(readable), installedFt())));
 		if(isInPlaceEdit(shellCommand::withoutLineJoins(shellCommand::withoutSearches(local)))) return inPlaceRefusal();
-		const std::string command = shellCommand::withoutLineJoins(local);
-		if(isCliEdit(command)) return cliRefusal();
+		if(isCliEdit(shellCommand::withoutLineJoins(local))) return cliRefusal();
+		const std::string command = shellCommand::withoutLineJoins(shellCommand::withoutProgramInput(local));
 		if(std::ranges::any_of(regex::split(R"(~\n|;|&&|\|\|~)", command), isHeredocToFile)) return heredocRefusal();
 		return "";
 	}

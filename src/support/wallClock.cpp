@@ -2,13 +2,16 @@
 
 #include "fail.h"
 #include "files.h"
+#include "process.h"
 #include "regex.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <thread>
@@ -34,6 +37,10 @@ namespace {
 		"December"};
 	const Strings WEEKDAYS = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
 
+	// Whoever reads or changes TZ, asks the C library for a date or uses what is kept of the zones has it, as no copy of
+	// this process may be made in the middle of that.
+	using zonesHeld = std::unique_lock<std::recursive_mutex>;
+
 	std::string zoneFolder() {
 		for(const std::string& folder : ZONE_FOLDERS) {
 			if(files::isFolder(folder)) return folder;
@@ -49,6 +56,7 @@ namespace {
 	// The old names ("US/Eastern") and the zone each stands for. Some systems, Debian among them, keep no files for
 	// them and list them only here.
 	const std::map<std::string, std::string>& oldNames() {
+		const zonesHeld held(process::sharedState());
 		static const std::map<std::string, std::string> links = []() {
 			std::map<std::string, std::string> listed;
 			const std::string rules = files::read(zoneFolder() + "/tzdata.zi").value_or("");
@@ -80,19 +88,33 @@ namespace {
 		return names;
 	}
 
-	// The name of the zone whose file the path is or leads to; '' for a file outside the zone folders. A link's own
-	// words come before the file they lead to, which may be a link to a zone of another name.
+	// The name of the zone whose file the path is or leads to; '' for a file that is none of the system's zones. A link's
+	// own words come before the file they lead to, which may be a link to a zone of another name.
 	std::string zoneOfFile(const std::string& path) {
 		const Strings paths = {path, files::linkTarget(path).value_or(""), files::resolved(path).value_or("")};
 		for(const std::string& named : paths) {
 			const std::size_t marker = named.find(ZONE_MARKER);
-			if(marker != text::npos) return named.substr(marker + ZONE_MARKER.size());
+			if(marker == text::npos) continue;
+			const std::string name = text::trimLeft(named.substr(marker + ZONE_MARKER.size()), "/");
+			if(wallClock::isZone(name)) return name;
 		}
 		return "";
 	}
 
+	// The zone of the file the C library reads where TZ is not set: its name, else its path. The library shows UTC for a
+	// file that is missing or holds no zone.
+	std::string zoneOfLocaltime(const std::string& path) {
+		const std::string name = zoneOfFile(path);
+		if(!name.empty()) return name;
+		const std::optional<std::string> bytes = files::read(path);
+		if(!bytes || !text::startsWith(*bytes, "TZif")) return "UTC";
+		if(bytes == files::read(zoneFolder() + "/UTC")) return "UTC";
+		return path;
+	}
+
 	// The name the system has a file for; the given name when it has none.
 	std::string filedName(const std::string& zone) {
+		const zonesHeld held(process::sharedState());
 		static std::map<std::string, std::string> known;
 		const auto found = known.find(zone);
 		if(found != known.end()) return found->second;
@@ -119,7 +141,10 @@ namespace {
 		char sign = '+';
 		if(offset < 0) sign = '-';
 		const int minutes = std::abs(offset) / 60;
-		return text::format("%c%02d%s%02d", sign, minutes / 60, separator.c_str(), minutes % 60);
+		const int seconds = std::abs(offset) % 60;
+		const std::string written = text::format("%c%02d%s%02d", sign, minutes / 60, separator.c_str(), minutes % 60);
+		if(seconds == 0) return written;
+		return written + separator + text::format("%02d", seconds);
 	}
 
 	// A moment read off the calendar cycle before or after 1970, as many years off as given. The C library holds no year
@@ -152,7 +177,10 @@ namespace {
 		const nearMoment near = broughtNear(epoch);
 		const std::time_t shifted = static_cast<std::time_t>(near.epoch + offset);
 		std::tm broken = {};
+		// This has the same lock inside the C library as a date in a zone.
+		zonesHeld held(process::sharedState());
 		::gmtime_r(&shifted, &broken);
+		held.unlock();
 		wallClock::moment moment = fromTm(broken, near.yearsOff);
 		moment.offset = offset;
 		moment.abbreviation = "UTC";
@@ -178,6 +206,7 @@ namespace {
 
 	// The C library shows UTC for a name it does not know, which nobody would notice. Each value is looked up once.
 	std::string requiredZone(const std::string& zone) {
+		const zonesHeld held(process::sharedState());
 		static std::string known;
 		if(zone == known) return zone;
 		if(!wallClock::isZone(zone) && !wallClock::isRule(zone)) {
@@ -189,12 +218,13 @@ namespace {
 	}
 
 	std::string chosenZone() {
+		const zonesHeld held(process::sharedState());
 		const char* chosen = std::getenv("FT_ZONE");
 		if(chosen == nullptr) return "";
 		return requiredZone(chosen);
 	}
 
-	bool isTzAsked = false;
+	std::atomic<bool> isTzAsked = false;
 
 	// An offset such as +02:00 is a zone for ft alone, and the C library knows none of that form.
 	bool namesZone(const std::string& tz) {
@@ -281,7 +311,9 @@ long long wallClock::daysBefore(long long year, int month, int day) {
 	return era * 146097 + dayOfEra - 719468;
 }
 
+// Until it is destroyed no other thread has a date in another zone, or starts a program with this one in its TZ.
 wallClock::keptZone::keptZone(const std::string& zone) {
+	zonesHeld held(process::sharedState());
 	std::string name = zone;
 	if(name.empty()) name = chosenZone();
 	if(name.empty()) {
@@ -296,9 +328,12 @@ wallClock::keptZone::keptZone(const std::string& zone) {
 		if(isChanged) ::setenv("TZ", wanted.c_str(), 1);
 	}
 	::tzset();
+	// The destructor gives it back.
+	held.release();
 }
 
 wallClock::keptZone::~keptZone() {
+	const zonesHeld held(process::sharedState(), std::adopt_lock);
 	if(!isChanged) return;
 	if(previous) {
 		::setenv("TZ", previous->c_str(), 1);
@@ -392,12 +427,16 @@ Strings wallClock::zoneNames() {
 	return Strings(names.begin(), names.end());
 }
 
-Strings wallClock::allZoneNames() {
-	const Strings current = zoneNames();
-	std::set<std::string> names(current.begin(), current.end());
-	for(const auto& [name, zone] : oldNames()) names.insert(name);
-	for(const std::string& name : filedNames()) names.insert(name);
-	return Strings(names.begin(), names.end());
+const Strings& wallClock::allZoneNames() {
+	const zonesHeld held(process::sharedState());
+	static const Strings all = []() {
+		const Strings current = zoneNames();
+		std::set<std::string> names(current.begin(), current.end());
+		for(const auto& [name, zone] : oldNames()) names.insert(name);
+		for(const std::string& name : filedNames()) names.insert(name);
+		return Strings(names.begin(), names.end());
+	}();
+	return all;
 }
 
 std::string wallClock::localZone() {
@@ -407,24 +446,26 @@ std::string wallClock::localZone() {
 }
 
 std::string wallClock::unknownTz() {
+	const zonesHeld held(process::sharedState());
 	const char* set = std::getenv("TZ");
 	if(!isTzAsked || set == nullptr || namesZone(set)) return "";
 	return set;
 }
 
-std::string wallClock::machineZone() {
+std::string wallClock::machineZone(const std::string& localtime) {
+	const zonesHeld held(process::sharedState());
 	isTzAsked = true;
 	if(!unknownTz().empty()) return "UTC";
 	const char* set = std::getenv("TZ");
 	std::string zone;
 	if(set == nullptr) {
-		zone = zoneOfFile("/etc/localtime");
+		zone = zoneOfLocaltime(localtime);
 	} else {
 		zone = text::trimLeft(set, ":");
 	}
 	// The C library reads an empty TZ as UTC, too.
 	if(zone.empty()) return "UTC";
-	if(zone[0] != '/') return zone;
+	if(zone[0] != '/' || set == nullptr) return zone;
 	const std::string name = zoneOfFile(zone);
 	if(name.empty()) return zone;
 	return name;

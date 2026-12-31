@@ -528,30 +528,94 @@ namespace {
 		if(house.failed > 0) add(sum, house);
 	}
 
+	// What the tests of a run printed themselves, set apart by the runner, and jest's list of what they left open. None
+	// of it tells how the run went.
+	namespace printedByTests {
+		// How far a passage goes below the line that opens it: while lines stand further in, or up to a blank one.
+		enum class extent { NONE, FURTHER_IN, TO_BLANK };
+
+		extent openedBy(const std::string& line) {
+			static const std::string OF_JEST = "~^\\s*console\\.[a-z]+(?:\\s+\\S+:\\d+)?\\s*$"
+				"|^Jest has detected the following \\d+ open handles?\\b~";
+			static const std::string OF_VITEST = "~^std(?:out|err) \\| \\S~";
+			if(regex::matches(OF_JEST, line)) return extent::FURTHER_IN;
+			if(regex::matches(OF_VITEST, line)) return extent::TO_BLANK;
+			return extent::NONE;
+		}
+
+		bool isPast(extent passage, std::size_t indent, const std::string& line) {
+			static const std::string NEXT_FILE = "~^ ?(?:FAIL|PASS) ~";
+			const bool isBlank = text::trimmed(line).empty();
+			if(passage != extent::FURTHER_IN) return passage == extent::NONE || isBlank;
+			return !isBlank && (text::leadingRun(line, " \t") <= indent || regex::matches(NEXT_FILE, line));
+		}
+
+		Strings leftOutOf(const Strings& lines) {
+			Strings kept;
+			extent passage = extent::NONE;
+			std::size_t indent = 0;
+			for(const std::string& line : lines) {
+				if(!isPast(passage, indent, line)) continue;
+				passage = openedBy(line);
+				indent = text::leadingRun(line, " \t");
+				if(passage == extent::NONE) kept.push_back(line);
+			}
+			return kept;
+		}
+	}
+
 	// Lines that tell how many tests failed, in words no format above reads.
 	namespace otherSummary {
 		const std::string NUMBER = "\\d+(?:,\\d{3})*";
 		const std::string THING = "(?:(?:test|suite|file|spec|check|example|scenario|step|case)s?\\s+)?";
 		const std::string FAILED = "(?:failed|failures?|failing|fail|errors?|errored|crashed|broken)";
 		const std::string COUNT = NUMBER + "\\s+" + THING + "[a-z]+";
+		// Maven's lines have one.
+		const std::string LOG_LEVEL = "(?:\\s*\\[(?:error|warn(?:ing)?|info)\\])?";
 		const std::string LABELLED_COUNT = "[a-z][a-z ]{0,30}[:=]\\s*" + NUMBER;
 		// "unit: 5 passed, 2 errors", "Test Files  1 failed | 1 passed (2)" or "=== 1 failed, 3 passed in 0.12s ===":
 		// counts and nothing else after a label.
-		const std::string COUNTS = "~^\\W*(?:[^:]{1,60}:\\s+|[\\w ]{1,40}\\s{2,})?" + COUNT
+		const std::string COUNTS = "~^" + LOG_LEVEL + "\\W*(?:[^:]{1,60}:\\s+|[\\w ]{1,40}\\s{2,})?" + COUNT
 			+ "(?:(?:\\s*[,|;/]\\s*|\\s+and\\s+)" + COUNT + ")*(?:\\s*\\(\\d+\\))?(?:\\s+in\\s+[\\d.:]+\\s*[a-z]*)?"
+			"(?:\\s+occurred outside of examples)?"
 			"(?:\\s*\\([^()]*\\))?\\W*$~i";
 		// "Tests run: 3, Failures: 1, Errors: 0, Time elapsed: 0.1 s".
-		const std::string LABELLED_COUNTS = "~^\\W*" + LABELLED_COUNT + "(?:\\s*,|\\W*$)~i";
+		const std::string LABELLED_COUNTS = "~^" + LOG_LEVEL + "\\W*" + LABELLED_COUNT + "(?:\\s*,|\\W*$)~i";
 		// Any number of them but 0.
 		const std::string SOME_FAILED = "~(?<![\\d,.])(?!0+\\b)" + NUMBER + "\\s+" + THING + FAILED + "\\b|\\b" + FAILED
 			+ "(?:\\s+tests?)?\\s*[:=]\\s*(?!0+\\b)\\d~i";
 		// Without one of these a label may be that of a log: "upload: 2 errors".
 		const std::string TELLS_OF_TESTS = "~\\b(?:pass(?:ed|es|ing)?|total|skipped|pending|todo|tests?|suites?|specs?"
-			"|examples?|scenarios?|results?|summary)\\b|^[^:=]*$|^[\\W\\d]*$~i";
+			"|examples?|scenarios?|results?|summary)\\b|^(?!\\s*\\[[a-z])[^:=]*$|^[\\W\\d]*$~i";
 		// The name of a test that passed may hold any words.
 		const std::string PASSED_TEST = "~^\\s*(?:✓|✔|√|✅|▶|(?:ok|PASS(?:ED)?)\\b(?!:))~i";
-		// What Go, Rust and Python print of a failure without a number.
-		const std::string VERDICT = "~^(?:--- FAIL: |FAIL(?:ED|URES?)?!?(?:\\s*$|\\t|\\s*\\()|test result: FAILED\\b)~";
+		// What Go, Rust and Python print of a failure without a number, and the lines of GoogleTest, CTest, prove,
+		// dotnet test, Swift and Deno.
+		const std::string VERDICT = "~^(?:--- FAIL: |FAIL(?:ED|URES?)?!?(?:\\s*$|\\t|\\s*\\()|test result: FAILED\\b"
+			"|\\[  FAILED  \\] |\\s*\\d+ FAILED TESTS?\\s*$"
+			"|\\d+% tests passed, (?!0 )\\d+ tests? failed out of |The following tests FAILED:|Result: FAIL\\b"
+			"|Failed!\\s+- Failed:|Test run summary: Failed!|Test Run Failed\\."
+			"|\\s*Executed \\d+ tests?, with (?:\\d+ tests? skipped and )?(?!0 )\\d+ failure"
+			"|✘ Test run with |\\*\\* TEST FAILED \\*\\*|FAILED \\| \\d)~";
+
+		// Whether the line is the title of a group of tests, as jest and mocha print one over the marks of its tests.
+		// One that failed below it is no reason to pass over the line.
+		bool isTitle(const Strings& lines, std::size_t place) {
+			static const std::string NOT_FAILED = "~^\\s*(?:✓|✔|√|✅|○|- )~";
+			static const std::string FAILED_TEST = "~^\\s*(?:✕|✗|✘|✖|×|❌|\\d+\\) |(?:not ok|FAIL(?:ED)?)\\b)~";
+			const std::size_t indent = text::leadingRun(lines[place], " \t");
+			if(indent == 0 || regex::matches("~\\bpass~i", lines[place])) return false;
+			const std::size_t lineCount = lines.size();
+			bool hasTests = false;
+			for(std::size_t below = place + 1; below < lineCount; below++) {
+				const std::string& line = lines[below];
+				if(text::trimmed(line).empty()) continue;
+				if(text::leadingRun(line, " \t") <= indent) break;
+				if(regex::matches(FAILED_TEST, line)) return false;
+				hasTests = hasTests || regex::matches(NOT_FAILED, line);
+			}
+			return hasTests;
+		}
 
 		bool tellsOfFailures(const std::string& line) {
 			if(regex::matches(VERDICT, line)) return true;
@@ -559,10 +623,20 @@ namespace {
 			if(!regex::matches(TELLS_OF_TESTS, line)) return false;
 			return regex::matches(COUNTS, line) || regex::matches(LABELLED_COUNTS, line);
 		}
+
+		// The first such line, '' for none.
+		std::string in(const Strings& lines) {
+			const std::size_t lineCount = lines.size();
+			for(std::size_t place = 0; place < lineCount; place++) {
+				if(tellsOfFailures(lines[place]) && !isTitle(lines, place)) return lines[place];
+			}
+			return "";
+		}
 	}
 }
 
-std::optional<testTally> testTally::of(const Strings& lines) {
+std::optional<testTally> testTally::of(const Strings& printed) {
+	const Strings lines = printedByTests::leftOutOf(printed);
 	std::vector<const runnerFormat*> runners;
 	maybeTally tally;
 	for(const runnerFormat& format : RUNNERS) {
@@ -580,8 +654,6 @@ std::optional<testTally> testTally::of(const Strings& lines) {
 		sum = settled(*tally);
 	}
 	if(!runners.empty()) addHouseFailures(sum, lines);
-	if(sum.failed > 0) return sum;
-	const auto told = std::find_if(lines.begin(), lines.end(), otherSummary::tellsOfFailures);
-	if(told != lines.end()) sum.uncounted = *told;
+	if(sum.failed == 0) sum.uncounted = otherSummary::in(lines);
 	return sum;
 }

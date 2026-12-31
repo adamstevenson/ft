@@ -3,11 +3,13 @@
 
 #include "encoding.h"
 #include "fail.h"
+#include "process.h"
 
 #include <pcre2.h>
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace {
@@ -29,8 +31,14 @@ namespace {
 	// Each thread has its own, as it has its own compiled patterns and matches.
 	thread_local bool gaveUp = false;
 
+	// While PCRE makes or frees machine code, which it does under a lock that all threads share.
+	using machineCodeHeld = std::lock_guard<std::recursive_mutex>;
+
 	struct codeRelease {
-		void operator()(pcre2_code* code) const { pcre2_code_free(code); }
+		void operator()(pcre2_code* code) const {
+			const machineCodeHeld held(process::sharedState());
+			pcre2_code_free(code);
+		}
 	};
 
 	struct dataRelease {
@@ -193,6 +201,7 @@ namespace {
 	}
 
 	void makeMachineCode(const compiledPattern& compiled) {
+		const machineCodeHeld held(process::sharedState());
 		pcre2_jit_compile(compiled.code.get(), PCRE2_JIT_COMPLETE);
 		compiled.isMachineCode = true;
 	}

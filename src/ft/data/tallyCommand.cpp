@@ -304,7 +304,7 @@ namespace {
 			+ " when letter case is ignored: ignore_case=true counts them as one";
 	}
 
-	// count or value. sort=true, which reaches here as 1, asks for the order there is without it.
+	// count or value. --sort true and --sort 1 ask for the order there is without it.
 	std::string orderOf(const flagValues& flags) {
 		const std::string by = flags.text("--sort", "count");
 		if(text::isOneOf(by, {"count", "true", "1"})) return "count";
@@ -479,7 +479,7 @@ Json tallyCommand::spec() const {
 			{"min", Json::object({{"type", "integer"}, {"cli", "--min"}, {"placeholder", "n"}, {"terse", true},
 				{"description", "Only values seen N times or more"}})},
 			{"sort", Json::object({{"type", "string"}, {"cli", "--sort"}, {"placeholder", "order"}, {"bare", true},
-				{"description", "count (default) or value"}})},
+				{"whenTrue", "count"}, {"description", "count (default) or value"}})},
 			{"limit", Json::object({{"type", "integer"}, {"cli", "--limit"}, {"placeholder", "n"}, {"terse", true},
 				{"description", "At most N values (default " + std::to_string(DEFAULT_LIMIT) + ")"}})},
 		})},

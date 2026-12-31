@@ -25,7 +25,7 @@ public:
 	// The tool a checked step names.
 	const mcpTool& toolOf(const Json& step) const;
 	// One call of a checked step, with base unless the step names its own; a step's filter narrows its own output, what
-	// it shows and what it hands on.
+	// it shows and what it hands on. What a call that failed says is its body, never data for a next step.
 	ftResult outcome(const Json& step, const std::string& base) const;
 	// The notes a checked step's arguments earn, said once however many times it runs: other names read as the tool's
 	// own, and the names it does not take, which it runs without.
@@ -55,6 +55,8 @@ public:
 	static std::string oneLine(const std::string& tool, const ftResult& result);
 	// The first lines of a call's text, and how many more there were.
 	static std::string excerpt(const std::string& text, std::size_t limit);
+	// The same of a text that was cut, counting what is missing from the whole one.
+	static std::string excerpt(const std::string& text, std::size_t limit, const std::string& whole);
 
 private:
 	toolTable tools;

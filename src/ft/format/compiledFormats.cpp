@@ -11,6 +11,8 @@ namespace {
 	// The return type and what else stands before a function's name, which no statement starts with.
 	const std::string TYPED = R"(^\s*(?:@\w+\s+)*(?!(?:return|else|if|for|while|switch|case|delete|new|throw|using|goto|do|catch)"
 		R"(|await|yield|co_return|co_await|co_yield)\b)(?:\w[\w:<>,.?\[\]\x7E]*+[*&]*+\s++[*&]*+)+)";
+	// <T extends Comparable<T>>, which may hold types of types.
+	const std::string TYPE_PARAMETERS = R"(<(?:[^<>()]|<(?:[^<>()]|<[^<>()]*+>)*+>)*+>)";
 	const std::string IS_NO_STATEMENT = R"((?!.*;\s*$))";
 
 	class compiledFormat : public fileFormat {
@@ -74,7 +76,10 @@ namespace {
 	protected:
 		std::string declaration() const override {
 			return "^\\s*" + ANNOTATIONS + MODIFIERS + R"((?:class|interface|enum|record|@interface)\s+{name}(?!\w)|)"
-				+ TYPED + R"({name}\s*\()" + IS_NO_STATEMENT;
+				+ TYPED + R"({name}\s*\()" + IS_NO_STATEMENT
+				// A method with types of its own, or such a constructor, which returns none.
+				+ "|^\\s*" + ANNOTATIONS + MODIFIERS + TYPE_PARAMETERS + "\\s*" + ANNOTATIONS
+				+ R"((?:\w[\w<>,.?&\[\]]*+\s++(?:\?\s++)?)*{name}\s*\()" + IS_NO_STATEMENT;
 		}
 	};
 
@@ -146,8 +151,8 @@ namespace {
 		// A val inside a function is a local variable: only one at the edge or marked const is a declaration.
 		std::string declaration() const override {
 			return "^\\s*" + ANNOTATIONS + MODIFIERS + R"((?:(?:enum\s+class|class|interface|object|typealias)\s+{name}(?!\w))"
-				R"(|fun\s+(?:<[^>]*>\s*)?(?:[\w.<>?]+\.)?{name}\s*\(|const\s+val\s+{name}(?!\w))|^)" + MODIFIERS
-				+ R"(va[lr]\s+{name}(?!\w))";
+				R"(|fun\s+(?:)" + TYPE_PARAMETERS + R"(\s*)?(?:[\w.<>?]+\.)?{name}\s*\()"
+				R"(|const\s+val\s+{name}(?!\w))|^)" + MODIFIERS + R"(va[lr]\s+{name}(?!\w))";
 		}
 	};
 

@@ -18,6 +18,11 @@ namespace {
 		return Json::list({replacing("one", "ONE").with(fields)});
 	}
 
+	// The string of a file whose list goes on with other parameters.
+	std::string runTogether(const std::string& rest) {
+		return FIRST_LINE.plain() + ", " + rest;
+	}
+
 	// Two files of one name, in the test's folder and in src/ under it.
 	void writeBoth(testCase& test) {
 		test.write("a.txt", CONTENT);
@@ -89,6 +94,29 @@ namespace {
 			&& test.read("a.txt") == "ONE\ntwo\n", numbered.text);
 	}
 
+	void misspelledDry(testCase& test) {
+		test.write("a.txt", CONTENT);
+		test.write("b.txt", CONTENT);
+		const std::vector<Json> values = {1, 0, 1.5, "yes", "", "[true]", false, nullptr, Json::list(), Json::list({true}),
+			Json::object(), only("b.txt", FIRST_LINE), only("b.txt", FIRST_LINE).plain()};
+		for(const Json& value : values) {
+			const reply run = batchIn(test.folder(), Json::object({{"a.txt", FIRST_LINE}, {"dry_run", value}}));
+			test.check("dry_run beside the files stops the call with " + value.plain(), run.isError
+				&& run.says("\"dry_run\" is no parameter of ft_batch, so nothing was written")
+				&& areUntouched(test, {"a.txt", "b.txt"}), run.text);
+		}
+		for(const std::string name : {"dryRun", "DRY", "dry-run", "--dry", "is_dry_run", "isDryRun", "dry run", "preview"}) {
+			const reply run = batchIn(test.folder(), Json::object({{"a.txt", FIRST_LINE}, {name, 1}}));
+			test.check("so does " + name, run.isError && areUntouched(test, {"a.txt"}), run.text);
+		}
+		const reply inside = batchIn(test.folder(), only("a.txt", runTogether("\"dry_run\": 1")));
+		test.check("and one inside the string of a file", inside.isError && areUntouched(test, {"a.txt"}), inside.text);
+		test.write("dry_run", CONTENT);
+		const reply named = batchIn(test.folder(), only("dry_run", FIRST_LINE));
+		test.check("a file of that name is edited all the same",
+			!named.isError && test.read("dry_run") == "ONE\ntwo\n", named.text);
+	}
+
 	void hintWithAll(testCase& test) {
 		test.write("a.txt", "one\none\none\n");
 		for(const bool isRegex : {false, true}) {
@@ -100,10 +128,6 @@ namespace {
 		const Json fields = Json::object({{"hint", 2}, {"all", "false"}});
 		const reply run = batchIn(test.folder(), only("a.txt", firstLineWith(fields)));
 		test.check("all=false goes with a hint", !run.isError && test.read("a.txt") == "one\nONE\none\n", run.text);
-	}
-
-	std::string runTogether(const std::string& rest) {
-		return FIRST_LINE.plain() + ", " + rest;
 	}
 
 	void controlsRunTogether(testCase& test) {
@@ -151,7 +175,8 @@ namespace {
 	}
 
 	const testGroup GROUP("mcp", {{"a batch under the name of a folder", underFolders},
-		{"switches a batch does not have", strangeSwitches}, {"hint with all", hintWithAll},
+		{"switches a batch does not have", strangeSwitches},
+		{"a dry switch written otherwise", misspelledDry}, {"hint with all", hintWithAll},
 		{"base and switches run together with a file", controlsRunTogether},
 		{"an edit that names another file", otherFileInEdit}, {"file names a batch cannot hold", namesItCannotHold}});
 }

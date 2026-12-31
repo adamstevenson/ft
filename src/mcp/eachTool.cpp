@@ -21,12 +21,17 @@
 
 namespace {
 	constexpr long long DEFAULT_MAX_ITEMS = 100;
-	const std::string PLACEHOLDER = "~\\{(item|file|basename|stem|ext|dir)\\}~";
+	// With the character before it when that belongs to the same path or word.
+	const std::string PLACEHOLDER = "~([\\w./-]?)\\{(item|file|basename|stem|ext|dir)\\}~";
 	const std::string ITEM = "{item}";
 	// The item as find -exec and xargs write it.
 	const std::string BARE_ITEM = "{}";
 	// The arguments whose own braces may mean something else.
 	const Strings CODE_ARGUMENTS = {"code", "stdin"};
+	const std::string EXEC = "exec";
+	const std::string COMMAND = "command";
+	// A word of a command line with its quotes and backslashes still on.
+	const std::string QUOTED_WORD = R"re(~(?:[^\s'"\\]|\\.|'[^']*+'|"(?:[^"\\]|\\.)*+")++~s)re";
 	// How many failures get their whole output, and how many lines of it.
 	constexpr std::size_t FAILURES_SHOWN = 5;
 	constexpr std::size_t FAILURE_LINES = 30;
@@ -37,6 +42,8 @@ namespace {
 		std::string item;
 		std::string tool;
 		ftResult result;
+		// The start of a failure's output, '' when its row holds all of it.
+		std::string excerpt = "";
 
 		bool hasFailed() const { return toolStep::statusOf(tool, result) == toolStep::status::failed; }
 	};
@@ -90,6 +97,8 @@ namespace {
 				given.push_back(source);
 			}
 		}
+		// What a step before it printed was nothing.
+		if(given.empty() && arguments["stdin"] == Json("")) return {{}, "stdin"};
 		if(given.size() != 1) {
 			fail("give one of items (a list), files (paths or globs) or stdin (one item per line), not "
 				+ std::to_string(given.size()));
@@ -105,14 +114,20 @@ namespace {
 
 	// {item}, or {file}, is the item whole; the rest read it as a path: src/a.txt has basename a.txt, stem a, ext txt and
 	// dir src.
-	std::string filledText(const std::string& pattern, const std::string& item) {
-		return regex::replaceEach(PLACEHOLDER, [&](const regex::match& found) -> std::string {
-			const std::string& part = found[1];
-			if(part == "basename") return files::nameOf(item);
-			if(part == "stem") return files::stemOf(item);
-			if(part == "ext") return files::extensionOf(item);
-			if(part == "dir") return files::folderOf(item);
-			return item;
+	std::string partOf(const std::string& item, const std::string& part) {
+		if(part == "basename") return files::nameOf(item);
+		if(part == "stem") return files::stemOf(item);
+		if(part == "ext") return files::extensionOf(item);
+		if(part == "dir") return files::folderOf(item);
+		return item;
+	}
+
+	// located is the item as the step finds it. It goes in where a path begins; after a folder, as in copies/{item}, the
+	// item goes in as it was given.
+	std::string filledText(const std::string& pattern, const std::string& item, const std::string& located) {
+		return regex::replaceEach(PLACEHOLDER, [&](const regex::match& found) {
+			if(found[1].empty()) return partOf(located, found[2]);
+			return found[1] + partOf(item, found[2]);
 		}, pattern);
 	}
 
@@ -133,18 +148,77 @@ namespace {
 		return value;
 	}
 
-	Json filled(const Json& step, const std::string& item) {
-		return withTexts(step, [&](const std::string& pattern) { return filledText(pattern, item); });
+	// The folder the step's paths resolve against for an item: base, or a base of its own.
+	std::string folderOf(const Json& step, const std::string& item, const std::string& base) {
+		Json own = Json::object();
+		if(step["base"].isText()) own["base"] = filledText(step["base"].text(), item, item);
+		givenValue::lendBase(own, Json::object({{"base", base}}));
+		return givenValue::base(own);
+	}
+
+	// A path relative to base as a step finds it whose own paths resolve against folder.
+	std::string locatedIn(const std::string& folder, const std::string& path, const std::string& base) {
+		if(folder == base) return path;
+		return givenPath::under(base, path);
+	}
+
+	std::string anyItemNamed(const std::string& given) {
+		return text::replace(BARE_ITEM, ITEM, given);
+	}
+
+	// A word that holds a blank is code, such as python's "d = {}; ...".
+	std::string itemNamedInWord(const std::string& word) {
+		if(word.find_first_of(text::whitespace) != text::npos) return word;
+		return anyItemNamed(word);
+	}
+
+	std::string itemNamedInLine(const std::string& line) {
+		return regex::replaceEach(QUOTED_WORD, [](const regex::match& found) { return itemNamedInWord(found[0]); }, line);
 	}
 
 	// The step with {} read as {item}, when it names no placeholder.
 	Json withItemNamed(Json step) {
 		if(regex::matches(PLACEHOLDER, step.plain())) return step;
+		const bool isExec = std::as_const(step)["tool"] == Json(EXEC);
 		for(auto& [name, value] : step.fields()) {
 			if(text::isOneOf(name, CODE_ARGUMENTS)) continue;
-			value = withTexts(value, [](const std::string& given) { return text::replace(BARE_ITEM, ITEM, given); });
+			if(isExec && name == COMMAND && givenValue::list(value).size() == 1) {
+				value = withTexts(value, itemNamedInLine);
+			} else if(isExec && (name == COMMAND || name == "args")) {
+				value = withTexts(value, itemNamedInWord);
+			} else {
+				value = withTexts(value, anyItemNamed);
+			}
 		}
 		return step;
+	}
+
+	// An exec step whose command is one text, as the list of its words, so that the name of a file stays one word
+	// whatever is in it. The step as it is where ft_exec does not split the command, or refuses it.
+	Json withWordsApart(const Json& step, const std::string& item, const std::string& folder) {
+		if(step["tool"] != Json(EXEC)) return step;
+		const Strings command = givenValue::texts(step[COMMAND]);
+		if(command.size() != 1 || !regex::matches(PLACEHOLDER, command[0])) return step;
+		const shellWords line = shellWords::of(command[0]);
+		if(line.words.size() < 2 || !line.isPlain() || !line.expandedIn(folder).empty()) return step;
+		const auto takesItem = [](const std::string& pattern) { return regex::matches(PLACEHOLDER, pattern); };
+		if(std::ranges::any_of(line.patterns, takesItem)) return step;
+		const std::string program = text::trim(filledText(command[0], item, item));
+		if(files::isFile(givenPath::under(folder, program))) return step;
+		Json apart = step;
+		apart[COMMAND] = line.words;
+		return apart;
+	}
+
+	Json filled(const Json& step, const std::string& item, const itemSource& source, const std::string& base) {
+		const std::string folder = folderOf(step, item, base);
+		std::string located = item;
+		if(source.areFiles) located = locatedIn(folder, item, base);
+		Json pattern = step;
+		if(source.areFiles || (!item.empty() && files::exists(givenPath::under(folder, item)))) {
+			pattern = withWordsApart(step, item, folder);
+		}
+		return withTexts(pattern, [&](const std::string& given) { return filledText(given, item, located); });
 	}
 
 	// The files an item names: itself, or each word of "x.js data/a.json"; none when it is anything else.
@@ -168,10 +242,15 @@ namespace {
 	filledSteps unnamedSteps(const Json& step, const itemSource& source, const std::string& base) {
 		const std::string tool = step["tool"].text();
 		filledSteps filled;
-		if(tool == "run" || tool == "exec") {
+		if(tool == "run" || tool == EXEC) {
+			const std::string folder = folderOf(step, "", base);
 			for(const std::string& item : source.items) {
 				Strings named = {item};
 				if(!source.areFiles) named = filesIn(item, base);
+				for(std::string& path : named) {
+					const bool isInFolder = !source.areFiles && files::isFile(givenPath::under(folder, path));
+					if(!isInFolder) path = locatedIn(folder, path, base);
+				}
 				if(!named.empty()) filled.calls.push_back(withLastArguments(step, named));
 			}
 			filled.note = "the step names no {item}, so each file went in as its last argument";
@@ -190,11 +269,11 @@ namespace {
 	filledSteps stepsFor(const Json& step, const itemSource& source, const std::string& base) {
 		if(!regex::matches(PLACEHOLDER, step.plain())) return unnamedSteps(step, source, base);
 		filledSteps steps;
-		for(const std::string& item : source.items) steps.calls.push_back(filled(step, item));
+		for(const std::string& item : source.items) steps.calls.push_back(filled(step, item, source, base));
 		return steps;
 	}
 
-	// Every text in the step's arguments in their order, its tool name aside.
+	// Every text in the step's arguments in their order, its tool name and code aside.
 	Strings textsOf(const Json& step) {
 		Strings texts;
 		std::vector<const Json*> pending = {&step};
@@ -204,27 +283,76 @@ namespace {
 			if(part.isText()) texts.push_back(part.text());
 			for(const Json& inner : part.items() | std::views::reverse) pending.push_back(&inner);
 			for(const auto& [name, inner] : part.fields() | std::views::reverse) {
-				if(name != "tool") pending.push_back(&inner);
+				if(name != "tool" && !text::isOneOf(name, CODE_ARGUMENTS)) pending.push_back(&inner);
 			}
 		}
 		return texts;
 	}
 
-	// The failure line every item gave, its item written {item}; '' unless at least two items ran and every one failed
-	// with the same line. It is cut only once the items are out of it, as a cut through an item makes the lines differ.
-	std::string sharedFailure(const std::vector<itemRun>& runs) {
-		if(runs.size() < 2) return "";
-		Strings lines;
-		for(const itemRun& run : runs) {
-			if(!run.hasFailed()) return "";
+	// All that a call printed, also what its body leaves out.
+	std::string wholeOutput(const itemRun& run) {
+		return text::trim(toolStep::outputOf(run.tool, cappedRun::whole(run.result)));
+	}
+
+	// The start of a failure's output for the section below the rows, '' when its row holds all of it.
+	std::string excerptOf(const itemRun& run, const std::string& output) {
+		if(!text::contains(output, "\n") && output.size() <= toolStep::LINE_CLIP) return "";
+		return toolStep::excerpt(text::trim(toolStep::outputOf(run.tool, run.result)), FAILURE_LINES, output);
+	}
+
+	std::string withItemOut(const std::string& given, const std::string& item) {
+		if(item.empty()) return given;
+		return text::replace(item, ITEM, given);
+	}
+
+	// Whether every item failed with one ending and one output, as it stands or with the item in it written {item}. Of the
+	// outputs, which may be long, it keeps the first only.
+	class failuresCompared {
+	public:
+		void add(const itemRun& run, const std::string& output) {
+			if(!run.hasFailed()) {
+				areEqual = false;
+				areEqualButForItem = false;
+			}
+			if(!areAlike()) return;
+			const std::string ending = toolStep::statusWord(run.tool, run.result) + "\n";
+			const std::string withoutItem = ending + withItemOut(output, run.item);
+			if(count == 0) {
+				first = ending + output;
+				firstWithoutItem = withoutItem;
+			}
+			count++;
+			if(first != ending + output) areEqual = false;
+			if(firstWithoutItem != withoutItem) areEqualButForItem = false;
+		}
+
+		// The line every item gave; '' unless at least two items ran and all failed alike. It is cut only once the items
+		// are out of it, and only when the output is shown below it.
+		std::string sharedLine(const std::vector<itemRun>& runs) const {
+			if(count < 2 || !areAlike()) return "";
+			const itemRun& run = runs[0];
 			std::string line = toolStep::wholeLine(run.tool, run.result);
-			if(!run.item.empty()) line = text::replace(run.item, ITEM, line);
+			if(!areEqual) line = withItemOut(line, run.item);
 			const std::string stopped = toolStep::timeoutWords(run.tool, run.result);
 			if(!stopped.empty()) line = stopped + ": " + line;
-			lines.push_back(line);
+			if(run.excerpt.empty()) return line;
+			return utf8Text::clipped(line, toolStep::LINE_CLIP);
 		}
-		if(givenValue::distinct(lines).size() > 1) return "";
-		return utf8Text::clipped(lines[0], toolStep::LINE_CLIP);
+
+	private:
+		long long count = 0;
+		bool areEqual = true;
+		bool areEqualButForItem = true;
+		std::string first;
+		std::string firstWithoutItem;
+
+		bool areAlike() const { return areEqual || areEqualButForItem; }
+	};
+
+	// One path that ends in the item: no command line, option or assignment.
+	bool isPathToItem(const std::string& pattern) {
+		if(!text::endsWith(pattern, "/" + ITEM) || text::startsWith(pattern, "-")) return false;
+		return pattern.find_first_of(" \t\r\n\"'=") == text::npos;
 	}
 
 	// "d/{item} names d/d/a.json, which does not exist, while {item} itself (d/a.json) does ..." when the step
@@ -232,10 +360,11 @@ namespace {
 	// missing that way.
 	std::string doubledFolder(const Json& step, const std::string& item, const std::string& base) {
 		if(!files::exists(givenPath::under(base, item))) return "";
+		const std::string folder = folderOf(step, item, base);
 		for(const std::string& pattern : textsOf(step)) {
-			if(!text::contains(pattern, ITEM) || pattern == ITEM) continue;
-			const std::string path = filledText(pattern, item);
-			if(files::exists(givenPath::under(base, path))) continue;
+			if(!isPathToItem(pattern)) continue;
+			const std::string path = filledText(pattern, item, item);
+			if(files::exists(givenPath::under(folder, path))) continue;
 			return pattern + " names " + path + ", which does not exist, while {item} itself (" + item + ") does: "
 				"with files, {item} holds the path with its folder; use {item}, or " + text::replace(ITEM, "{basename}", pattern);
 		}
@@ -250,19 +379,17 @@ namespace {
 		return exitStatus::described(run.result.exit);
 	}
 
-	// The whole output of each failure whose row could not hold it, up to FAILURES_SHOWN of them.
+	// The output of each failure whose row could not hold it, up to FAILURES_SHOWN of them.
 	Strings failureSections(const std::vector<itemRun>& runs) {
 		Strings sections;
 		long long unshown = 0;
 		for(const itemRun& run : runs) {
-			const std::string output = text::trim(toolStep::outputOf(run.tool, run.result));
-			if(!run.hasFailed() || !text::contains(output, "\n")) continue;
+			if(run.excerpt.empty()) continue;
 			if(sections.size() == FAILURES_SHOWN) {
 				unshown++;
 				continue;
 			}
-			sections.push_back("---- " + run.item + ": " + endingOf(run) + "\n"
-				+ toolStep::excerpt(output, FAILURE_LINES));
+			sections.push_back("---- " + run.item + ": " + endingOf(run) + "\n" + run.excerpt);
 		}
 		if(unshown > 0) {
 			sections.push_back("---- " + quantity::of(unshown, "more failure", "more failures") + " shown by their rows only");
@@ -341,6 +468,12 @@ namespace {
 		return lost;
 	}
 
+	// A program keeps no list of the files it names, so they are read out of its text; a filter that kept nothing of it
+	// leaves an empty list.
+	bool keepsNoList(const itemRun& run) {
+		return toolStep::runsProgram(run.tool) && !run.result.files;
+	}
+
 	ftResult gathered(const std::vector<itemRun>& runs) {
 		ftResult result;
 		Strings lines = rowsOf(runs);
@@ -352,7 +485,7 @@ namespace {
 			if(!data.empty()) result.data += data + "\n";
 			givenValue::append(named, run.result.files.value_or(Strings()));
 		}
-		result.files = givenValue::distinct(named);
+		if(std::ranges::none_of(runs, keepsNoList)) result.files = givenValue::distinct(named);
 		return result;
 	}
 }
@@ -373,15 +506,21 @@ ftResult eachTool::run(const Json& arguments) const {
 	if(itemCount > maxItems) source.items.resize(static_cast<std::size_t>(maxItems));
 	const filledSteps steps = stepsFor(checked, source, base);
 	std::vector<itemRun> runs;
+	failuresCompared compared;
 	std::size_t left = cappedRun::KEPT_LIMIT;
 	for(const Json& call : steps.calls) {
-		runs.push_back({source.items[runs.size()], checked["tool"].text(), step.outcome(call, base)});
-		keepWithin(left, runs.back());
+		itemRun run = {source.items[runs.size()], checked["tool"].text(), step.outcome(call, base)};
+		std::string output;
+		if(run.hasFailed()) output = wholeOutput(run);
+		run.excerpt = excerptOf(run, output);
+		compared.add(run, output);
+		keepWithin(left, run);
+		runs.push_back(std::move(run));
 		if(stopsOnFailure && runs.back().hasFailed()) break;
 	}
 	ftResult result = gathered(runs);
 	result.verdict = summaryOf(runs, itemCount, maxItems);
-	const std::string shared = sharedFailure(runs);
+	const std::string shared = compared.sharedLine(runs);
 	if(!shared.empty()) result.body = sharedFailureBody(runs, shared, doubledFolder(checked, runs[0].item, base));
 	result.notes = step.notesOn(checked);
 	if(!steps.note.empty()) result.notes.push_back(steps.note);

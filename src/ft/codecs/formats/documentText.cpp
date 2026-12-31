@@ -2,6 +2,7 @@
 
 #include "encodedText.h"
 #include "encoding.h"
+#include "fail.h"
 #include "hash.h"
 #include "regex.h"
 #include "textCodec.h"
@@ -36,11 +37,13 @@ Json documentText::ofUnsigned(std::uint64_t number) {
 
 std::string documentText::keyOf(const Json& key) {
 	if(key.isText()) return key.text();
-	return encoded(key);
+	std::optional<std::string> name = encoded(key);
+	if(!name) fail("a key of this document cannot be written as JSON");
+	return std::move(*name);
 }
 
-std::string documentText::encoded(const Json& document) {
-	return document.encoded({.bareSlashes = true, .bareUnicode = true, .keepsZeroFraction = true}).value_or("");
+std::optional<std::string> documentText::encoded(const Json& document) {
+	return document.encoded({.bareSlashes = true, .bareUnicode = true, .keepsZeroFraction = true});
 }
 
 textCodecs codecsOf::documents() {

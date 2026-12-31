@@ -26,7 +26,8 @@ Together with `leanft on` a session has no shell of its own and works through ft
 | `--network` | Allows IP connections, and serves `ft_http`, `ft_dns`, `ft_tls` and `ft_reach` |
 
 A path may begin with `~/`. The server does not start when an option is misspelled, when a path does not exist, or when
-the project would be `/`, your home folder or a folder above it. The client is told why.
+the project would be `/`, your home folder or a folder above it, or when `--sandbox` is given twice. The client is told
+why.
 
 ## What a program inside can use
 
@@ -111,7 +112,8 @@ Most tools work as they do outside, within the folders above. These differ:
 | `ft_job` | Its programs end with the server |
 | `ft_snapshot`, `ft_tail`, `ft_tmp` | What they store is in the temporary folder, and goes with it. `--write ~/.local/state` keeps snapshots |
 
-The model is told in the server's instructions which folders it can write and whether there is a network.
+The model is told in the server's instructions which folders it can write, the temporary one by its path, which ones
+`--read` adds, that besides these only system folders and those on `PATH` can be read, and whether there is a network.
 
 ## What it needs
 

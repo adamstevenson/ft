@@ -201,10 +201,11 @@ namespace {
 		soughtWord(const std::string& word, const std::string& bare, const std::string& pattern)
 			: word(word), pattern(pattern), cut(bare, word, pattern), isName(!isPhrase(bare)),
 			wordPattern("~\\b" + word + "\\b~"),
-			renamingPattern("~(?|" + NAMES_FOLLOW + "\\b\\K" + word + "\\s+as\\s+([A-Za-z_]\\w*)"
-				"|^\\s*\\K" + word + "\\s+as\\s+([A-Za-z_]\\w*)" + ENDS_LISTED_NAME + ")~i"),
-			namingPattern("~(?:" + NAMES_FOLLOW + "|^\\s*)\\b\\K([A-Za-z_]\\w*)\\s+as\\s+" + word + ENDS_LISTED_NAME + "~i"),
-			declaringPattern("~\\b(?:" + DECLARING + ")\\s+" + word + "\\b~i") {}
+			renamingPattern("~(?|" + NAMES_FOLLOW + "\\b\\K" + asWritten(word) + "\\s+as\\s+([A-Za-z_]\\w*)"
+				"|^\\s*\\K" + asWritten(word) + "\\s+as\\s+([A-Za-z_]\\w*)" + ENDS_LISTED_NAME + ")~i"),
+			namingPattern("~(?:" + NAMES_FOLLOW + "|^\\s*)\\b\\K([A-Za-z_]\\w*)\\s+as\\s+" + asWritten(word)
+				+ ENDS_LISTED_NAME + "~i"),
+			declaringPattern("~\\b(?:" + DECLARING + ")\\s+" + asWritten(word) + "\\b~i") {}
 
 		const std::string& name() const { return word; }
 
@@ -297,6 +298,9 @@ namespace {
 		// "Y as X" the other way round.
 		std::string namingPattern;
 		std::string declaringPattern;
+
+		// The word for a pattern that reads its keywords in any case: function user(): User declares no User.
+		static std::string asWritten(const std::string& word) { return "(?-i:" + word + ")"; }
 
 		// Where the line gives the word another name, gives something else the word for a name, or declares it.
 		void addNamings(formPlaces& forms, const lineViews& lines, std::size_t index, const std::string& at) const {
@@ -447,6 +451,9 @@ namespace {
 				}
 				from += count;
 			}
+			if(from < pathCount) {
+				scope = "in the first " + std::to_string(from) + " of " + std::to_string(pathCount) + " files ";
+			}
 		}
 
 		// Looks up what the lines found give the names to, one step on: Haiku 4.5 was told of `RETRY_LIMIT as
@@ -483,8 +490,8 @@ namespace {
 				const soughtWord& word = sought[index];
 				Strings parts = {word.missedWords(places[index]), word.namingWords(places[index])};
 				std::erase(parts, "");
-				if(!parts.empty()) notes.push_back(word.name() + ": " + text::join("; ", parts));
-				for(const std::string& renamed : word.renameNotes(places[index])) notes.push_back(renamed);
+				if(!parts.empty()) notes.push_back(word.name() + ": " + scope + text::join("; ", parts));
+				for(const std::string& renamed : word.renameNotes(places[index])) notes.push_back(scope + renamed);
 			}
 			return notes;
 		}
@@ -494,6 +501,8 @@ namespace {
 
 		const std::vector<soughtWord>& sought;
 		placesByWord places;
+		// "in the first 2000 of 5000 files " when not all were looked at, else ''.
+		std::string scope;
 
 		// None at all for a file that smallText passes over.
 		placesByWord placesIn(const std::string& path) const {

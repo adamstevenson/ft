@@ -26,6 +26,8 @@ namespace {
 			"1.12345678901234567891"},
 		{"other notations", "1.5e3\n+2.25\n.5\n2.5E-2\n1.0E-1\n", "min 0.025, max 1500", "1502.875"},
 		{"a suffix", "1.15k\n0.07\n9.95M\n", "min 0.07, max 9950000", "9951150.07"},
+		{"zeros of every form", ".00\n-.0\n0e99\n0E99999\n.50\n1.25\n12345678901234567.89\n",
+			"min 0, max 12345678901234567.89", "12345678901234569.64"},
 		{"commas", "\"1,234.56\"\n\"-1,000.01\"\n", "min -1000.01, max 1234.56", "234.55"},
 	};
 
@@ -105,6 +107,17 @@ namespace {
 		test.check("an exact sum has no note", !exact.says("not exact"), exact.all());
 	}
 
+	void exactSumsWithoutNote(testCase& test) {
+		test.write("export.csv", "amount,qty\n12345678901234567.89,1\n.00,2\n0.01,3\n");
+		const programAnswer sums = test.ft({"table", "--sum", "amount,amount*qty", "export.csv"});
+		test.check("a zero without a digit before its point leaves sums exact", sums.says("12345678901234567.9\n")
+			&& sums.says("12345678901234567.92\n") && !sums.says("not exact"), sums.all());
+		test.write("took.txt", "took  0.1 ms\ntook  0.2 ms\ntook 5 ms\ntook 1,234.5 ms\ntook 12345678901234567.89 ms\n");
+		const programAnswer taken = test.ft({"stats", "--pattern", "took(.*)ms", "--stats", "sum,min", "took.txt"});
+		test.check("so do blanks around the numbers of a pattern", taken.says("sum     12345678901235807.69\n")
+			&& taken.says("min     0.1\n") && !taken.says("not exact"), taken.all());
+	}
+
 	void longNumbersInRows(testCase& test) {
 		const std::string number = "123456789012345678901234567890.12345";
 		test.write("long.csv", "k,n\nx," + number + "\n");
@@ -116,5 +129,6 @@ namespace {
 	const testGroup GROUP("data", {{"exact sums of columns", sumsOfColumns},
 		{"statistics of decimals", statisticsOfDecimals}, {"exact products of columns", productsOfColumns},
 		{"totals past the digits kept", numbersPastTheDigits},
-		{"sums that are not exact", sumsThatAreNotExact}, {"long numbers in rows", longNumbersInRows}});
+		{"sums that are not exact", sumsThatAreNotExact}, {"exact sums without a note", exactSumsWithoutNote},
+		{"long numbers in rows", longNumbersInRows}});
 }

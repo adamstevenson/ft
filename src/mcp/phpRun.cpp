@@ -14,8 +14,10 @@
 
 namespace {
 	// A call of one of PHP's program starters by its plain name. The lookbehind passes over a method (->exec),
-	// a static call (::exec), a variable function ($exec), a longer name (myexec) and a namespaced one (\Db\exec).
-	const std::string STARTS_PROGRAMS = R"re(~(?<![\w$>:\\])(exec|shell_exec|system|passthru|proc_open|popen)\s*\(~)re";
+	// a static call (::exec), a variable function ($exec), a longer name (myexec) and a namespaced one (\Db\exec); the
+	// part before the | passes over a declaration (function exec, function &exec) and a class (new exec).
+	const std::string STARTS_PROGRAMS = R"re(~(?<![\w$])(?i:function\s*&\s*|function\s+|new\s+)\w+\s*\((*SKIP)(*FAIL))re"
+		R"re(|(?<![\w$>:\\])(exec|shell_exec|system|passthru|proc_open|popen)\s*\(~)re";
 
 	// The seconds PHP gets past its own timer to end by it.
 	constexpr long long PHP_GRACE = 2;
@@ -28,8 +30,8 @@ namespace {
 	};
 
 	// The -- ends php's own options, so the script's arguments reach $argv even when they start with a dash.
-	phpScript inlineScript(const std::string& code) {
-		const std::string problem = runRoutes::commandLineProblem(code);
+	phpScript inlineScript(const std::string& code, const std::string& base) {
+		const std::string problem = runRoutes::commandLineProblem(code, base);
 		if(!problem.empty()) fail(problem);
 		return {{"-r", runRoutes::withoutOpenTag(code), "--"}, code};
 	}
@@ -45,7 +47,7 @@ namespace {
 
 	phpScript scriptIn(const Json& arguments, const std::string& base) {
 		const std::string code = givenValue::text(arguments, "code");
-		if(!code.empty()) return inlineScript(code);
+		if(!code.empty()) return inlineScript(code, base);
 		return fileScript(givenValue::text(arguments, "file"), base);
 	}
 
@@ -104,6 +106,10 @@ ftResult phpRun::run(const Json& arguments) {
 	if(!files::isFolder(base)) fail("ft_run: no such directory: " + base);
 	const long long timeout = cappedRun::timeoutIn(arguments);
 	const bool isHardened = arguments["hardened"].truthy();
+	if(isHardened) {
+		const std::string problem = phpSandbox::problemWith(base);
+		if(!problem.empty()) fail("ft_run: " + problem + ", so nothing ran");
+	}
 
 	Strings command = {cappedRun::onPath("ft_run", "php")};
 	givenValue::append(command, options(base, timeout, isHardened));

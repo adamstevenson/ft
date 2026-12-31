@@ -4,6 +4,8 @@
 #include "cappedRun.h"
 #include "fail.h"
 #include "givenValue.h"
+#include "numbers.h"
+#include "outputFilter.h"
 #include "regex.h"
 #include "regexTools.h"
 #include "wallClock.h"
@@ -41,17 +43,87 @@ namespace {
 		return text::toReal((*stated)[1]);
 	}
 
+	// The step as one attempt runs it.
+	struct attemptCall {
+		Json step;
+		// The seconds the step allows, and those left to it when they are fewer; 0 when its timeout was not cut.
+		double allowed = 0;
+		double left = 0;
+	};
+
 	// The step with its timeout cut to the seconds left.
-	Json withinBudget(Json step, const mcpTool& tool, double left) {
-		if(!tool.takes("timeout")) return step;
+	attemptCall withinBudget(const Json& step, const mcpTool& tool, double left) {
+		attemptCall call = {step};
+		if(!tool.takes("timeout")) return call;
 		const double budget = std::max(1.0, std::ceil(left));
-		if(givenValue::real(step, "timeout", usualTimeoutOf(tool)) > budget) step["timeout"] = static_cast<long long>(budget);
-		return step;
+		call.allowed = givenValue::real(step, "timeout", usualTimeoutOf(tool));
+		if(call.allowed <= budget) return call;
+		call.left = budget;
+		call.step["timeout"] = static_cast<long long>(budget);
+		return call;
 	}
 
-	bool hasSucceeded(const std::string& tool, const ftResult& result, const std::string& pattern) {
+	void addTexts(Strings& texts, const Json& value) {
+		if(value.isText() && !value.text().empty()) texts.push_back(value.text());
+		for(const Json& inner : value.items()) addTexts(texts, inner);
+		for(const auto& [name, inner] : value.fields()) addTexts(texts, inner);
+	}
+
+	// Every text in the step's arguments and its base, the longest first, as a short one may be a part of a longer one.
+	Strings textsOf(Json step, const std::string& base) {
+		step.fields().erase("tool");
+		Strings texts;
+		addTexts(texts, step);
+		if(!base.empty()) texts.push_back(base);
+		std::ranges::stable_sort(texts, std::ranges::greater(), &std::string::size);
+		return texts;
+	}
+
+	// Whether the place between two bytes is inside a word.
+	bool splitsWord(const std::string& words, std::size_t place) {
+		if(place == 0 || place >= words.size()) return false;
+		return text::isWordByte(words[place - 1]) && text::isWordByte(words[place]);
+	}
+
+	// The words less a text wherever it is no part of a longer word, so that a search for "a" leaves "match" whole.
+	std::string without(const std::string& given, const std::string& words) {
+		std::string rest;
+		std::size_t start = 0;
+		std::size_t found = words.find(given);
+		while(found != text::npos) {
+			const std::size_t end = found + given.size();
+			if(splitsWord(words, found) || splitsWord(words, end)) {
+				found = words.find(given, found + 1);
+				continue;
+			}
+			rest += words.substr(start, found - start);
+			start = end;
+			found = words.find(given, end);
+		}
+		return rest + words.substr(start);
+	}
+
+	// What until_pattern is matched against: the output, less the step's own texts where the tool only says that it found
+	// nothing or why it did not run. "no match for ready" is no sign of ready.
+	std::string judgedOutput(const std::string& tool, ftResult result, const Strings& given) {
+		const bool isRefusal = result.exit == FT_ERROR && result.verdict.empty();
+		std::vector<std::string*> sentences;
+		if(result.noResult) {
+			sentences.push_back(&result.verdict);
+			for(std::string& note : result.notes) sentences.push_back(&note);
+		} else if(isRefusal) {
+			sentences.push_back(&result.body);
+		}
+		for(std::string* sentence : sentences) {
+			for(const std::string& text : given) *sentence = without(text, *sentence);
+		}
+		return toolStep::outputOf(tool, result);
+	}
+
+	bool hasSucceeded(const std::string& tool, const ftResult& result, const std::string& pattern,
+		const std::string& judged) {
 		if(pattern.empty()) return toolStep::statusOf(tool, result) == toolStep::status::ok;
-		if(regex::matches(pattern, toolStep::outputOf(tool, cappedRun::uncut(result)))) return true;
+		if(regex::matches(pattern, judged)) return true;
 		if(!regex::lastFailed()) return false;
 		fail("until_pattern " + pattern + " needs too much backtracking on the step's output, so whether it matches "
 			"cannot be said; write it without one repeat inside another");
@@ -103,15 +175,40 @@ namespace {
 		return text::join("\n", rows);
 	}
 
+	// The first lines of the last output, or the first bytes where these lines are too long.
+	std::string startOf(const std::string& output) {
+		const std::string lines = toolStep::excerpt(output, SHOWN_LINES);
+		if(lines.size() <= cappedRun::OUTPUT_LIMIT) return lines;
+		const std::size_t end = utf8Text::charStart(output, cappedRun::OUTPUT_LIMIT);
+		return output.substr(0, end) + "\n… " + quantity::of(output.size() - end, "more byte", "more bytes");
+	}
+
+	// Takes the notes that tell of missing output out of a result. ft_retry shows only the start of what the step
+	// answered, so it is the step that a filter has to be on.
+	Strings takenLossNotes(ftResult& result) {
+		Strings taken;
+		for(const std::string& note : result.notes) {
+			if(!outputFilter::tellsOfMissing(note)) continue;
+			taken.push_back(text::replace("a filter on this call", "a filter on the step", note));
+		}
+		std::erase_if(result.notes, outputFilter::tellsOfMissing);
+		return taken;
+	}
+
 	// The last attempt's result under the sentence; a one-line output the sentence already quotes is not shown twice.
-	ftResult underSentence(const std::string& sentence, const ftResult& last, const std::string& output) {
+	ftResult underSentence(const std::string& sentence, const std::string& tool, ftResult last) {
 		ftResult result;
 		result.verdict = sentence;
-		const std::string shown = text::trim(output);
+		result.notes = takenLossNotes(last);
+		const std::string shown = text::trim(toolStep::outputOf(tool, last));
 		const bool isQuoted = text::endsWith(sentence, ": " + shown);
-		if(!shown.empty() && !isQuoted) result.body = toolStep::excerpt(shown, SHOWN_LINES);
+		if(!shown.empty() && !isQuoted) result.body = startOf(shown);
 		result.data = last.data;
-		result.files = last.files.value_or(Strings());
+		result.files = last.files;
+		result.folders = last.folders;
+		result.lostBytes = last.lostBytes;
+		result.errorsLost = last.errorsLost;
+		result.ranIn = last.ranIn;
 		return result;
 	}
 
@@ -120,6 +217,21 @@ namespace {
 		const std::string took = duration::measured(seconds);
 		if(last.sessionRun <= attempt) return took;
 		return took + "; the last attempt was run " + std::to_string(last.sessionRun) + " in this session";
+	}
+
+	// "; ft_retry's own timeout left the last attempt 1 of its step's 30 seconds" when the attempt took all that was left
+	// to it, '' otherwise. What stopped it names the timeout it was given, which is not the one its step asks for.
+	std::string cutWords(const attemptCall& call, double seconds) {
+		if(call.left == 0 || seconds < call.left) return "";
+		return "; ft_retry's own timeout left the last attempt " + numbers::shown(call.left) + " of its step's "
+			+ numbers::shown(call.allowed) + " seconds";
+	}
+
+	// Why a pattern that would match a line of the output did not match the output, '' for any other.
+	std::string lineNote(const std::string& bare, const std::string& judged) {
+		if(bare.empty() || !regex::matches(regexTools::delimit(bare, "m"), judged)) return "";
+		return "until_pattern would match a line of the last output: ^ and $ stand for the ends of the whole output, and "
+			"(?m) at its start makes them those of a line";
 	}
 
 	// "gave up after 10 attempts (30.0s): exit 1: connection refused"
@@ -139,6 +251,7 @@ ftResult retryTool::run(const Json& arguments) const {
 	if(!problem.empty()) fail("step: " + problem + ", so nothing ran");
 	const std::string tool = checked["tool"].text();
 	const std::string pattern = patternIn(arguments);
+	const Strings given = textsOf(checked, base);
 	const double started = wallClock::preciseNow();
 	const double deadline = started + givenValue::real(arguments, "timeout", DEFAULT_TIMEOUT);
 	const long long mostAttempts = givenValue::integer(arguments, "attempts", 0);
@@ -146,18 +259,27 @@ ftResult retryTool::run(const Json& arguments) const {
 	const double longestWait = std::max(wait, LONGEST_WAIT);
 	Strings failures;
 	for(long long attempt = 1; true; attempt++) {
-		const ftResult last = step.outcome(withinBudget(checked, step.toolOf(checked), deadline - wallClock::preciseNow()),
-			base);
-		const bool isDone = hasSucceeded(tool, last, pattern);
+		const double begun = wallClock::preciseNow();
+		const attemptCall call = withinBudget(checked, step.toolOf(checked), deadline - begun);
+		const ftResult last = cappedRun::uncut(step.outcome(call.step, base));
+		std::string judged;
+		if(!pattern.empty()) judged = judgedOutput(tool, last, given);
+		const bool isDone = hasSucceeded(tool, last, pattern, judged);
 		const double now = wallClock::preciseNow();
 		callCancel::stopIfAsked();
 		if(isDone || now >= deadline || attempt == mostAttempts) {
 			const std::string took = tookWords(now - started, attempt, last);
 			std::string sentence = "succeeded on attempt " + std::to_string(attempt) + " after " + took;
-			if(!isDone) sentence = gaveUpSentence(attempt, took, gaveWords(tool, last), pattern);
-			ftResult result = underSentence(sentence, last, toolStep::outputOf(tool, last));
+			std::string missedLine;
+			if(!isDone) {
+				sentence = gaveUpSentence(attempt, took + cutWords(call, now - begun), gaveWords(tool, last), pattern);
+				missedLine = lineNote(givenValue::text(arguments, "until_pattern"), judged);
+			}
+			ftResult result = underSentence(sentence, tool, last);
 			result.body = bodyAfter(failures, result.body);
-			result.notes = step.notesOn(checked);
+			const Strings readings = step.notesOn(checked);
+			result.notes.insert(result.notes.begin(), readings.begin(), readings.end());
+			if(!missedLine.empty()) result.notes.push_back(missedLine);
 			return result;
 		}
 		failures.push_back(said(tool, last));

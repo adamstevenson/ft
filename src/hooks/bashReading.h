@@ -12,6 +12,12 @@
 // command is given as commands, with -c '...' or as a here-doc, is read as well.
 class bashReading {
 public:
+	// Options of a program: single letters, and names such as "--user".
+	struct valuedOptions {
+		std::string letters;
+		Strings names;
+	};
+
 	explicit bashReading(const std::string& command);
 	bashReading(const bashReading&) = delete;
 	bashReading& operator=(const bashReading&) = delete;
@@ -41,18 +47,24 @@ public:
 	// Whether it runs its input, or what follows -c, as commands.
 	bool isShell(const shellCall& call) const;
 
+	// The text behind -c, with its quotes, of each shell that the command itself calls and not a text in it.
+	std::vector<textSpan> textsForShells() const;
+
 	// The here-doc whose << is at the offset.
 	std::optional<hereDoc> hereDocAt(std::size_t offset) const;
 
 private:
 	std::string command;
 	bashParts parts;
+	// How many calls there are outside of the texts for a shell and the here-docs. They come first.
+	std::size_t outermostCalls = 0;
 	std::unordered_map<std::size_t, std::size_t> hereDocsByOffset;
 
 	void readInnerTexts(bashScanner& scanner);
+	std::size_t shellTextIndex(const shellCall& call) const;
 	void readShellWord(bashScanner& scanner, std::size_t callIndex) const;
 	void readHereDocsOf(bashScanner& scanner, std::size_t callIndex) const;
 	bool isInputRunByShell(const shellCall& call) const;
 	std::size_t programIndexOf(const shellCall& call) const;
-	std::size_t behindOptions(const shellCall& call, std::size_t index, const std::string& valued) const;
+	std::size_t behindOptions(const shellCall& call, std::size_t index, const valuedOptions& valued) const;
 };

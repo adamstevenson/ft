@@ -15,6 +15,21 @@ namespace {
 	bool isBlank(const std::string& text) {
 		return text.find_first_not_of(text::whitespace) == text::npos;
 	}
+
+	// The verdict and the body as it was before alike blocks were folded.
+	std::string unfoldedText(const ftResult& result) {
+		if(result.unfoldedBody.empty()) return result.withoutNotes();
+		ftResult unfolded;
+		unfolded.verdict = result.verdict;
+		unfolded.body = result.unfoldedBody;
+		return unfolded.withoutNotes();
+	}
+
+	// Data without a final line end is ended first, so that its last line and the first one added stay two.
+	void addData(std::string& data, const std::string& added) {
+		if(!data.empty() && !added.empty() && !text::endsWith(data, "\n")) data += "\n";
+		data += added;
+	}
 }
 
 ftResult ftResult::nothing(const std::string& sentence) {
@@ -35,6 +50,7 @@ ftResult ftResult::fromRecord(const Json& record, const std::string& errors) {
 	result.data = record["data"].text();
 	result.files = record["files"].texts();
 	result.folders = record["folders"].texts();
+	result.hasSeveralSources = result.files->size() + result.folders.size() > 1;
 	result.exit = static_cast<int>(record["exit"].integer());
 	result.noResult = record["noResult"].truthy();
 	return result;
@@ -46,17 +62,28 @@ ftResult ftResult::joined(const std::string& verdict, const std::vector<ftResult
 	joined.verdict = verdict;
 	Strings shown;
 	Strings files;
+	Strings sources;
+	bool isFolded = false;
 	bool listsFiles = true;
 	for(const ftResult& part : parts) {
 		shown.push_back(part.withoutNotes());
-		joined.data += part.data;
+		if(!part.unfoldedBody.empty()) isFolded = true;
+		if(!part.source.empty() && part.ranIn.empty()) sources.push_back(part.source);
+		addData(joined.data, part.data);
+		joined.lostBytes += part.lostBytes;
+		joined.errorsLost += part.errorsLost;
 		givenValue::append(joined.notes, part.attributedNotes());
 		if(!part.files) listsFiles = false;
 		givenValue::append(files, part.files.value_or(Strings()));
 	}
 	joined.notes = givenValue::distinct(joined.notes);
 	if(listsFiles) joined.files = givenValue::distinct(files);
+	joined.hasSeveralSources = givenValue::distinct(sources).size() > 1 || (joined.files && joined.files->size() > 1);
 	joined.body = text::join(delimiter, shown);
+	if(!isFolded) return joined;
+	Strings unfolded;
+	for(const ftResult& part : parts) unfolded.push_back(unfoldedText(part));
+	joined.unfoldedBody = text::join(delimiter, unfolded);
 	return joined;
 }
 

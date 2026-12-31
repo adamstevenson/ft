@@ -26,4 +26,7 @@ struct tlsHandshake {
 
 	// The name is sent without the final dot of its absolute form, which RFC 6066 keeps out of a handshake.
 	static tlsHandshake on(int socket, const std::string& serverName, int timeoutSeconds);
+	// How strong a client here wants keys and signatures to be, as OpenSSL and its settings have it; 0, for any, when
+	// OpenSSL can make no client.
+	static int securityLevel();
 };

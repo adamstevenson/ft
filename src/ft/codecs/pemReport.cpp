@@ -93,8 +93,9 @@ namespace {
 		return text::lower(digits.get());
 	}
 
-	// "RSA, 2048 bits".
+	// "RSA, 2048 bits". There is no key where OpenSSL cannot load it, as one on a curve it does not know.
 	std::string keyKind(const EVP_PKEY* key) {
+		if(key == nullptr) return "of an unknown kind";
 		const char* name = EVP_PKEY_get0_type_name(key);
 		if(name == nullptr) return "of an unknown kind";
 		return std::string(name) + ", " + std::to_string(EVP_PKEY_get_bits(key)) + " bits";
@@ -105,6 +106,8 @@ namespace {
 		std::vector<certificatePointer> chain;
 		chain.emplace_back(d2i_X509(nullptr, &at, static_cast<long>(bytes.size())));
 		if(!chain[0]) return "certificate that cannot be read\n";
+		// The trust settings of a TRUSTED CERTIFICATE come after it and are no part of its fingerprint.
+		const std::string_view own = std::string_view(bytes).substr(0, static_cast<std::size_t>(at - startOf(bytes)));
 		const certificateCheck check(chain, "", {});
 		return "certificate of " + check.subject() + "\n"
 			+ "  issued by " + check.issuer() + "\n"
@@ -112,7 +115,7 @@ namespace {
 			+ ": " + check.expiryText() + "\n"
 			+ "  names: " + briefList::of(check.names()) + "\n"
 			+ "  key: " + keyKind(X509_get0_pubkey(chain[0].get())) + "\n"
-			+ "  serial " + serialOf(chain[0].get()) + ", sha256 " + hash::ofText(bytes, "sha256") + "\n";
+			+ "  serial " + serialOf(chain[0].get()) + ", sha256 " + hash::ofText(own, "sha256") + "\n";
 	}
 
 	std::string requestLines(const std::string& bytes) {

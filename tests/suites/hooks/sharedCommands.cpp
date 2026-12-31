@@ -68,6 +68,63 @@ namespace {
 		}
 	}
 
+	void programsHandedAHook(testCase& test) {
+		const hookChecks home(test, {});
+		const Strings wrapped = {"/my/wrapper.sh /x/ft-hook ftGuard", "python3 /my/audit.py --run /x/ft-hook ftGuard",
+			"bash /my/run.sh /x/ft-hook ftGuard", "nohup /my/work.sh /x/ft-hook ftGuard", "ssh box /x/ft-hook ftGuard",
+			"timeout 5 /my/wrapper.sh /x/ft-hook ftGuard", "php /my/wrapper.php /x/ft-hook ftGuard",
+			"bash -c '/my/wrapper.sh /x/ft-hook ftGuard'", "find /x -name ft-hook -exec /x/ft-hook ftGuard \\;"};
+		for(const std::string& command : wrapped) {
+			const std::string own = settingsWith({command});
+			test.write(SETTINGS, own);
+			const programAnswer on = switched({"on", "ftGuard"});
+			test.check("on leaves it and says so: " + command, on.exit == 0 && on.says("in a command of yours")
+				&& test.read(SETTINGS) == own, on.all());
+			const programAnswer off = switched({"off"});
+			test.check("off leaves it, names it and fails", off.exit == 1 && off.says("take it out by hand: " + command)
+				&& test.read(SETTINGS) == own, off.all());
+		}
+		for(const std::string& command : Strings{"env A=b /x/ft-hook ftGuard", "timeout --signal KILL 5 /x/ft-hook ftGuard",
+			"nice -n 5 /x/ft-hook ftGuard", "nohup /x/ft-hook ftGuard", "time -p /x/ft-hook ftGuard",
+			"exec /x/ft-hook ftGuard", "sudo -u me /x/ft-hook ftGuard", "ionice -c 3 nice /x/ft-hook ftGuard"}) {
+			test.write(SETTINGS, settingsWith({command}));
+			const programAnswer off = switched({"off"});
+			test.check("off takes it out: " + command, off.exit == 0 && settingsIn(test) == Json::object(), off.all());
+		}
+	}
+
+	// Each level doubled the time it took.
+	void commandsInCommands(testCase& test) {
+		const hookChecks home(test, {});
+		const std::string command = text::repeat("eval $(", 18) + "/x/ft-hook ftGuard" + text::repeat(")", 18);
+		const std::string own = settingsWith({command});
+		test.write(SETTINGS, own);
+		const programAnswer status = switched({"status", "ftGuard"});
+		test.check("a hook far inside is found", status.exit == 0, status.all());
+		test.inTime("at once", status, 2);
+		const programAnswer off = switched({"off"});
+		test.check("what is too much to read stays, and off names it", off.exit == 1
+			&& off.says("take it out by hand: " + command) && test.read(SETTINGS) == own, off.all());
+	}
+
+	void aPlainEntryRenewedBesideASharedOne(testCase& test) {
+		const hookChecks home(test, {});
+		const std::string program = builtPrograms::path("ft-hook");
+		const std::string shared = program + " ftGuard; /my/work.sh";
+		test.write(SETTINGS, settingsWith({"/gone/ft-hook ftGuard", shared}));
+		const programAnswer on = switched({"on", "ftGuard"});
+		test.same("on renews the plain entry", settingsIn(test),
+			Json::parse(settingsWith({shared, "'" + program + "' ftGuard"})).value);
+		test.check("and tells of the other one", on.exit == 0 && on.says("in a command of yours") && on.says(shared), on.all());
+		test.check("status has nothing more to advise", !switched({"status"}).says("is not there"));
+		test.check("on again changes nothing", switched({"on", "ftGuard"}).says("which said so already"));
+
+		test.write(SETTINGS, settingsWith({program + " ftGuard", "/gone/ft-hook ftGuard; /my/work.sh"}));
+		const programAnswer status = switched({"status"});
+		test.check("status looks at both", status.says("/gone/ft-hook is not there: change this command of yours"),
+			status.all());
+	}
+
 	void aPlainEntryAndASharedOne(testCase& test) {
 		const hookChecks home(test, {});
 		const std::string shared = "/x/ft-hook ftGuard; /my/work.sh";
@@ -136,12 +193,30 @@ namespace {
 			test.same("it goes: " + called, settingsIn(test), Json::object());
 		}
 		test.write(SETTINGS, settingsWith({test.pathOf("two/ft-hook") + " ftGuard"}));
-		switched({"off", "--calling", own + ":" + test.pathOf("two/ft-hook")});
+		switched({"off", "--calling", own, "--calling=" + test.pathOf("two/ft-hook")});
 		test.same("it may have several paths", settingsIn(test), Json::object());
+		test.write("a:b/ft-hook", "#!/bin/sh\n", 0755);
+		test.write(SETTINGS, settingsWith({"'" + test.pathOf("a:b/ft-hook") + "' ftGuard"}));
+		switched({"off", "--calling", test.pathOf("a:b/ft-hook")});
+		test.same("and one with a colon in it", settingsIn(test), Json::object());
 		test.check("on has no such option", switched({"on", "--calling", own}).complains("--calling belongs to"));
+		test.check("it takes a value", switched({"off", "--calling="}).complains("--calling needs a value"));
+	}
+
+	void aDryRunOfOff(testCase& test) {
+		const hookChecks home(test, {});
+		const std::string shared = "/x/ft-hook ftGuard; /my/work.sh";
+		test.write(SETTINGS, settingsWith({"/x/ft-hook ftGuard", shared}));
+		const programAnswer dry = switched({"off", "--dry-run"});
+		test.check("what stays is told before the settings are shown", dry.exit == 1
+			&& dry.output.find("take it out by hand") < dry.output.find("would become:")
+			&& dry.says("would become:"), dry.all());
 	}
 
 	const testGroup GROUP("hooks", {{"work beside a hook", workBesideAHook}, {"guards round a hook", guardsRoundAHook},
+		{"programs handed a hook", programsHandedAHook}, {"commands in commands", commandsInCommands},
+		{"a plain entry renewed beside a shared one", aPlainEntryRenewedBesideASharedOne},
+		{"a dry run of off", aDryRunOfOff},
 		{"a plain entry and a shared one", aPlainEntryAndASharedOne}, {"programs that are gone", programsThatAreGone},
 		{"hooks of another installation", hooksOfAnotherInstallation},
 		{"hooks of the same installation", hooksOfTheSameInstallation}});

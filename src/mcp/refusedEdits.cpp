@@ -6,6 +6,7 @@
 #include "wording.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 	constexpr std::size_t MOST_NAMED = 6;
@@ -33,8 +34,9 @@ namespace {
 		return edits;
 	}
 
-	// Its text with the line breaks that anchors have.
+	// Its text with the line breaks that anchors have. Nothing for a pipe or a device, which may never come to an end.
 	std::optional<std::string> contentOf(const std::string& file) {
+		if(!files::isFile(file)) return std::nullopt;
 		const std::optional<std::string> read = files::read(file);
 		if(!read) return std::nullopt;
 		return text::replace("\r\n", "\n", *read);
@@ -133,12 +135,14 @@ namespace {
 	// A refused batch writes none of its edits, and a model that sends again only the one whose anchor missed takes the
 	// others for made: the reply says "success". So the edits of a refused batch are kept until a batch writes the
 	// file, and the reply to that call names those it left out. They are dropped before that when the file is written
-	// whole, has another put in its place, or goes. Measured: Haiku lost three edits of four so.
+	// whole, has another put in its place, or goes. Measured: Haiku lost three edits of four so. A batch refused in part
+	// does the same for the files it wrote.
 	class refusedEdits : public callAdvisor {
 	public:
 		bool leads() const override { return true; }
 
 		Strings notesFor(const std::string& tool, const Json& arguments) override {
+			if(notesOnPart) return std::exchange(notesOnPart, std::nullopt).value();
 			Strings notes;
 			if(!isWritingBatch(tool, arguments)) return notes;
 			for(const auto& [file, sent] : editsByFile(arguments)) {
@@ -159,19 +163,49 @@ namespace {
 		}
 
 		void rememberRefusal(const std::string& tool, const Json& arguments, const std::string& answer) override {
+			notesOnPart.reset();
 			if(!isWritingBatch(tool, arguments)) return;
 			const Json report = Json::parse(answer).value;
 			if(report["failed"].size() == 0) return;
 			std::unordered_map<std::string, Json::List> given = editsByFile(arguments);
 			for(const Json& failed : report["failed"].items()) {
 				const std::string file = realPath(failed["file"]);
+				// No batch can edit what is there and no regular file, so none can leave out an edit of it.
+				if(files::exists(file) && !files::isFile(file)) {
+					refused.erase(file);
+					continue;
+				}
 				keep(refused[file], given[file], contentOf(file).value_or(""));
 			}
+			if(hasChangedAFile(report)) notesOnPart = notesOnWritten(report, given);
 		}
 
 	private:
 		// The edits of each file's refused batches, by the file's real path.
 		std::unordered_map<std::string, std::vector<earlierEdit>> refused;
+		// The notes on the files that a batch refused in part did write, from its remembrance until the dispatcher asks for
+		// them, which it does at once.
+		std::optional<Strings> notesOnPart;
+
+		// Whether a batch that refused some file is refused in part: one that changed none is refused whole.
+		static bool hasChangedAFile(const Json& report) {
+			const Json::List& written = report["written"].items();
+			return std::ranges::any_of(written, [](const Json& file) { return file["changed"].truthy(); });
+		}
+
+		// The notes on the files a report lists as written, whose earlier edits are dropped with that.
+		Strings notesOnWritten(const Json& report, const std::unordered_map<std::string, Json::List>& given) {
+			Strings notes;
+			for(const Json& written : report["written"].items()) {
+				const std::string file = realPath(written["file"]);
+				const auto sent = given.find(file);
+				if(sent == given.end()) continue;
+				const Json::List missing = leftOut(file, sent->second);
+				if(!missing.empty()) notes.push_back(noteOn(file, missing));
+				refused.erase(file);
+			}
+			return notes;
+		}
 
 		static bool isWritingBatch(const std::string& tool, const Json& arguments) {
 			return tool == "ft_batch" && !arguments["dry"].truthy();

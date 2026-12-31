@@ -20,6 +20,7 @@ namespace {
 		{2, {"SIGINT", ""}},
 		{3, {"SIGQUIT", ""}},
 		{4, {"SIGILL", "an illegal instruction"}},
+		{5, {"SIGTRAP", "a trap, often a failed check of its own"}},
 		{6, {"SIGABRT", "an abort, often a failed assertion"}},
 		{7, {"SIGBUS", "a bus error"}},
 		{8, {"SIGFPE", "an arithmetic error"}},
@@ -30,6 +31,9 @@ namespace {
 		{13, {"SIGPIPE", "its reader went away"}},
 		{14, {"SIGALRM", ""}},
 		{15, {"SIGTERM", ""}},
+		{24, {"SIGXCPU", "its limit of processor time"}},
+		{25, {"SIGXFSZ", "its limit on the size of a file"}},
+		{31, {"SIGSYS", "a forbidden system call"}},
 	};
 
 	const std::map<int, std::string> CODES = {

@@ -5,7 +5,9 @@
 #include "regex.h"
 #include "toolMentions.h"
 #include "wallClock.h"
+#include "wholeWord.h"
 
+#include <functional>
 #include <limits>
 
 namespace {
@@ -29,13 +31,26 @@ namespace {
 		return {files::size(file), files::modified(file)};
 	}
 
-	// The highest count for a file too big to count, or gone, so no range is taken to reach its end.
-	long long lineCount(const std::string& file) {
-		if(!files::exists(file) || files::size(file) > COUNTED_BYTES) return std::numeric_limits<long long>::max();
+	// The highest count for a file too big to count, or gone, and for a pipe or a device, which may never come to an end,
+	// so no range is taken to reach its end.
+	long long countedLines(const std::string& file) {
+		if(!files::isFile(file) || files::size(file) > COUNTED_BYTES) return std::numeric_limits<long long>::max();
 		const std::string content = files::read(file).value_or("");
 		const long long lines = text::countOf(content, "\n");
 		if(content.empty() || content.back() == '\n') return lines;
 		return lines + 1;
+	}
+
+	// The lines of the files the call of this thread names, each counted once however many ranges of it are read.
+	std::unordered_map<std::string, long long>& countsOfCall() {
+		thread_local std::unordered_map<std::string, long long> counts;
+		return counts;
+	}
+
+	long long lineCount(const std::string& file) {
+		const auto [entry, isNew] = countsOfCall().try_emplace(file, 0);
+		if(isNew) entry->second = countedLines(file);
+		return entry->second;
 	}
 
 	// A map counts lines without showing them, and a block or a span ends where its text does; any other read
@@ -77,6 +92,7 @@ namespace {
 		std::string pattern = arguments["pattern"].text();
 		if(pattern.empty() || arguments["invert"].truthy()) return "";
 		if(arguments["fixed"].truthy()) pattern = regex::quoted(pattern);
+		if(arguments["word"].truthy()) pattern = wholeWord::pattern(pattern);
 		if(arguments["ignore_case"].truthy()) pattern = "(?i)" + pattern;
 		return pattern;
 	}
@@ -88,14 +104,15 @@ namespace {
 	}
 
 	// The files a call, or a step of a pipe, reads through to their end, each with the ft_wait call that waits for a line
-	// of it. A folder searched has none.
-	orderedMap<std::string, std::string> filesReadToEnd(const std::string& tool, const Json& arguments) {
+	// of it. A folder searched has none. Only the files asked about are looked into.
+	orderedMap<std::string, std::string> filesReadToEnd(const std::string& tool, const Json& arguments,
+		const std::function<bool(const std::string&)>& isAskedAbout) {
 		orderedMap<std::string, std::string> read;
 		for(const calledWith::call& call : calledWith::calls(tool, arguments)) {
 			for(const Json& entry : readsOf(call.tool, call.arguments)) {
 				for(const std::string& file : calledWith::resolved({entry["file"]}, call.arguments)) {
 					if(read.has(file) || calledWith::isGlob(file) || files::isFolder(file)) continue;
-					if(reachesEnd(entry, file)) read[file] = waitCall(file, call.arguments);
+					if(isAskedAbout(file) && reachesEnd(entry, file)) read[file] = waitCall(file, call.arguments);
 				}
 			}
 		}
@@ -121,13 +138,19 @@ namespace {
 	public:
 		explicit pollingReads(const callAdvisors::Written& written) : written(written) {}
 
+		void beforeCall(const std::string&, const Json&) override {
+			countsOfCall().clear();
+		}
+
 		Strings notesFor(const std::string& tool, const Json& arguments) override {
 			if(toolMentions::isHidden("wait")) return {};
 			const double now = wallClock::preciseNow();
 			const Strings waitedFor = filesWaitedFor(tool, arguments);
+			const auto isPoll = [&](const std::string& file) {
+				return !text::isOneOf(file, waitedFor) && isPolled(file, now);
+			};
 			Strings notes;
-			for(const auto& [file, call] : filesReadToEnd(tool, arguments)) {
-				if(text::isOneOf(file, waitedFor) || !isPolled(file, now)) continue;
+			for(const auto& [file, call] : filesReadToEnd(tool, arguments, isPoll)) {
 				if(text::isOneOf(call, ends[file].waitCallsTold)) continue;
 				notes.push_back(text::format("this file's end was read %.0fs ago too; to wait for a line, ONE call "
 					"waits and answers when it appears: %s (timeout=60 for longer)",
@@ -140,7 +163,8 @@ namespace {
 			for(const std::string& file : filesWaitedFor(tool, arguments)) ends.erase(file);
 			const double now = wallClock::preciseNow();
 			std::erase_if(ends, [&](const auto& read) { return now - read.second.at > POLL_SECONDS; });
-			for(const auto& [file, call] : filesReadToEnd(tool, arguments)) {
+			const auto isAny = [](const std::string&) { return true; };
+			for(const auto& [file, call] : filesReadToEnd(tool, arguments, isAny)) {
 				const bool polled = isPolled(file, now);
 				endRead& end = ends[file];
 				if(polled) end.waitCallsTold.push_back(call);

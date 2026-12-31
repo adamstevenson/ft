@@ -2,13 +2,15 @@
 
 #include "regex.h"
 #include "searchTargets.h"
-#include "textReplacer.h"
 #include "toolMentions.h"
 #include "wording.h"
 
 namespace {
-	// Those a pattern also matches without: in [^\r\n], and in \r? or \r*.
-	const std::string OPTIONAL = R"(~\[\^(?:\\.|[^\]\\])*\]|\\r[?*]~s)";
+	// Those a pattern also matches without: in [^\r\n], and in \r? or \r*. Any other escape is passed over whole, so that
+	// neither the r? of \\r? nor the [^ of \[^ is taken for one.
+	const std::string OPTIONAL = R"(~\[\^(?:\\.|[^\]\\])*\]|\\r[?*]|\\.(*SKIP)(*FAIL)~s)";
+	// The character itself, and each way to write it.
+	const std::string CARRIAGE_RETURN = R"(~\r|(?<!\\)(?:\\\\)*\\(?:r|x0?d|x\{0*d\}|015)~i)";
 	// A set of characters and any other escape are passed over whole.
 	const std::string LINE_ENDING = R"re(~(?:\[(?:\\.|[^\]\\])*\]|\\(?!r\\n).)(*SKIP)(*FAIL)|\\r\\n|\r\n~s)re";
 
@@ -21,9 +23,10 @@ namespace {
 	}
 }
 
-bool carriageReturns::areSoughtBy(const std::string& pattern, const std::string& modifiers) {
-	const std::string required = regex::replace(OPTIONAL, "", pattern);
-	return regexReplacer(required, modifiers, "", 1).seeksCarriageReturn();
+bool carriageReturns::areSoughtBy(const std::string& pattern, const std::string&) {
+	// What is left is only looked through: with a set gone and its quantifier still there it is no pattern any more. The
+	// space keeps the text on both sides of what is cut from being read as one escape.
+	return regex::matches(CARRIAGE_RETURN, regex::replace(OPTIONAL, " ", pattern));
 }
 
 std::string carriageReturns::words(const searchTargets& targets) {

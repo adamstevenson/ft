@@ -17,10 +17,11 @@ namespace documentText {
 	// NaN and the infinities, which JSON has no number for, as text.
 	Json ofReal(double number);
 	Json ofUnsigned(std::uint64_t number);
-	// A key of another type as the text of its value.
+	// A key of another type as the text of its value; fails for one that cannot be encoded.
 	std::string keyOf(const Json& key);
 
-	std::string encoded(const Json& document);
+	// Nothing when it holds what JSON cannot, as a text that is not UTF-8 or an infinite number.
+	std::optional<std::string> encoded(const Json& document);
 }
 
 // Each reads one whole document, nothing when the text is not one.

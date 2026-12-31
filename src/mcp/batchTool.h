@@ -7,9 +7,10 @@
 // delimiter.
 class batchTool {
 public:
-	// The body is ft's one JSON line per call, then any "note: " lines. A call that wrote nothing is refused with that
-	// JSON. One that wrote some files and refused others says so in the line above the JSON and is not marked as an
-	// error, since Claude Code runs no PostToolUse hook after an error, and the written files would go unchecked.
+	// The body is ft's one JSON line per call, then any "note: " lines. A call that refused a file and changed none is
+	// refused with that JSON. One that changed some files and refused others says so in the line above the JSON and is
+	// not marked as an error, since Claude Code runs no PostToolUse hook after an error, and the written files would go
+	// unchecked.
 	static ftResult run(const Json& arguments);
 
 	// Each edit of a call, whichever way its map was given, with its file's whole path as "file".

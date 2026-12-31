@@ -39,19 +39,22 @@ namespace {
 			test.check(running + " that is taken back makes way for the next call, whose reply is the only one",
 				next.says("2:two") && wallClock::preciseNow() - cancelled < SOON_SECONDS, next.text);
 			test.check("and nothing it started runs on", calls.comesToEnd());
-			test.same("or leaves a file", calls.temporaryFiles(), Strings{});
+			// The next call is answered while this one is still being stopped.
+			test.check("or leaves a file", waitFor([&calls]() { return calls.temporaryFiles().empty(); }),
+				text::join(" ", calls.temporaryFiles()));
 		}
 		test.check("an edit taken back is not made", !calls.isEditMade());
 	}
 
-	// The next call starts while the one before it is still being stopped, so it is tried several times.
+	// A program waits for the writes sent before it. It starts as soon as the edit has been stopped, so it is tried
+	// several times.
 	void callsBehind(testCase& test) {
 		const endlessCalls calls(test);
 		mcpClient server(calls.options());
 		Strings others;
 		for(int time = 0; time < 10; time++) {
 			calls.forgetLast();
-			server.ask("ft_exec", calls.program());
+			server.ask("ft_batch", calls.edit());
 			server.ask("ft_exec", programCall("python3", {"-c", "import time; time.sleep(0.3); print(\"ran on\")"}));
 			calls.comesToRun();
 			server.cancel(1);
@@ -71,7 +74,10 @@ namespace {
 		wallClock::sleep(0.3);
 		server.cancel();
 		server.call("ft_show", SHOW);
-		test.check("a retry that waits is taken back too", wallClock::preciseNow() - started < SOON_SECONDS);
+		server.server().closeInput();
+		const int exit = server.server().ending(SOON_SECONDS).exit;
+		test.check("a retry that waits is taken back too, so the server can end",
+			exit == 0 && wallClock::preciseNow() - started < SOON_SECONDS, std::to_string(exit));
 	}
 
 	// After the second of two archives is listed, the server compares them, for a note.
@@ -108,17 +114,17 @@ namespace {
 	}
 
 	void beforeItsTurn(testCase& test) {
-		mcpClient server(serverChecks::atHome(test));
-		server.ask("ft_exec", programCall("python3", {"-c", "import time; time.sleep(1)"}));
-		server.ask("ft_write", Json::object({{"file", "queued.txt"}, {"content", "x"}}));
+		const endlessCalls calls(test);
+		mcpClient server(calls.options());
+		server.ask("ft_batch", calls.edit());
+		if(!calls.comesToRun()) test.stop("the edit is not checked");
+		server.ask("ft_write", Json::object({{"file", "edited.php"}, {"content", "<?php\n"}, {"force", true}}));
 		server.cancel();
 		server.write(PING);
 		test.same("a ping is answered while a call runs", server.nextReply()["id"], "ping");
-		const mcpClient::reply answer = server.answer();
-		test.check("and the call after it", text::startsWith(answer.text, "exit 0"), answer.text);
-		const Json next = server.exchange(PING);
-		test.check("one taken back before its turn never runs", next["id"] == Json("ping") && !files::isFile("queued.txt"),
-			next.plain());
+		server.cancel(1);
+		const mcpClient::reply next = server.call("ft_show", Json::object({{"file", "edited.php"}}));
+		test.check("one taken back before its turn never runs", next.says("echo 1;") && !calls.isEditMade(), next.text);
 	}
 
 	const testGroup GROUP("server", {{"calls taken back", stoppedCalls}, {"calls behind one taken back", callsBehind},

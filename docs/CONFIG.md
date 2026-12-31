@@ -6,8 +6,11 @@ One JSON file holds the settings. ft looks for it in this order:
 2. `$XDG_CONFIG_HOME/ft/config.json`, when `XDG_CONFIG_HOME` is set
 3. `~/.config/ft/config.json`
 
-There is no file after the installation, and then every default applies. This one uses every key, and all of them are
-optional:
+The path in `FT_CONFIG` may begin with `~/`. `ft-mcp` takes a relative one from the folder it is started in, also when
+`--sandbox` names another folder.
+
+There is no file after the installation, and then every default applies. Only a file that `FT_CONFIG` names has to be
+there when `ft-mcp` starts; `ft tools off` makes it. This one uses every key, and all of them are optional:
 
 ```json
 {
@@ -147,6 +150,9 @@ too, and the message gives its line and column. With such a file:
 - `ft tools` gives the reason and changes nothing. Correct the file, or delete it.
 - The hooks go on as if there were no file, and say so on stderr.
 
+`ft-mcp` does not start either, and gives the reason in the same way, when `FT_CONFIG` names a file that is not there,
+as after a typing error or a move. Every tool would be on otherwise.
+
 ```console
 $ echo '{"tols": {"off": ["run"]}}' > /work/shop/ft.json
 $ FT_CONFIG=/work/shop/ft.json ft-mcp </dev/null
@@ -164,7 +170,7 @@ ft-mcp: the settings file /work/shop/ft.json cannot be used: it has the key "tol
 
 | Variable | What it does |
 |---|---|
-| `FT_CONFIG` | Names the settings file |
+| `FT_CONFIG` | Names the settings file, which has to be there for `ft-mcp` |
 | `FT_ZONE` | The zone for all dates |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | Take the place of `~/.config` and `~/.local/state` |
 | `CLAUDE_CONFIG_DIR` | Claude Code's folder, for `leanft`, `ft-hook` and `uninstall.sh`; without it `~/.claude` |

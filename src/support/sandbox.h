@@ -33,14 +33,16 @@ namespace sandbox {
 
 	// Confines the calling process, which must have no second thread, and all it starts from here on, for good. It
 	// fails with the reason when it cannot, and the process then has to end, as it may be confined in part. It closes
-	// every open file but stdin, stdout and stderr, and sets the variables that name the temporary folder.
+	// every open file but stdin, stdout and stderr, and sets the variables that name the temporary folder and the copy
+	// of the user's git settings in it.
 	void confine(const walls& walls, const std::string& temporaryFolder);
 	// "NAME=value" for those variables, for a program that is started with an environment of its own; none outside.
 	Strings variables();
 
 	// Does the work in a copy of this process, with a temporary folder of its own, and returns the exit code the work
 	// returned, or 128 plus the signal that ended it. Then every process it left is killed and the folder removed. A
-	// signal that asks this process to end is handed on to the copy, which is killed when it does not end soon.
+	// signal that asks this process to end is handed on to the copy, which is killed when it does not end soon. In a
+	// process that ends with its parent, the end of the parent is such a signal too.
 	int supervise(const std::function<int(const std::string& temporaryFolder)>& work);
 	// Removes the temporary folder of a supervise() whose process was killed, and so could not do it.
 	void removeFolderOf(pid_t supervisor);

@@ -7,12 +7,18 @@
 #include <vector>
 
 // The shapes of secrets. A token with a format of its own is a likely secret; a password=, secret= or
-// token= assignment is a possible one, since only its name says it is secret.
+// token= assignment is a possible one, since only its name says it is secret, and so is the password of a URL.
 class secretRules {
 public:
+	// The part of a pattern that leads to the password of a URL; its one group is the scheme. The user may be missing, as
+	// in redis://:password@host. Digits up to a slash are a port and [ starts an IPv6 address: https://host:8080/@scope/name
+	// has no password. The scheme is bounded and starts no search within a run of letters, as a line may be one.
+	static inline const std::string BEFORE_URL_PASSWORD = "(?:(?<![A-Za-z])([A-Za-z][A-Za-z0-9+.-]{0,30}+))?+"
+		"://[^/\\s:@\\[]*+:(?!\\d{1,5}/)";
+
 	struct finding {
 		std::string kind;
-		// The value masked, or for a whole file its size.
+		// The value masked, for a URL its scheme and the length of the password, or for a whole file its size.
 		std::string shown;
 		bool isLikely = false;
 	};

@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <spawn.h>
 #include <unistd.h>
 
@@ -57,6 +58,8 @@ namespace {
 			problem = ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, complaints.c_str(), O_WRONLY, 0);
 		}
 		char** words = arguments.data();
+		// The environment it is given is not to change meanwhile.
+		const std::lock_guard<std::recursive_mutex> held(process::sharedState());
 		if(problem == 0) problem = ::posix_spawnp(&program, words[0], &actions, attributes.get(), words, environ);
 		::posix_spawn_file_actions_destroy(&actions);
 		return problem;
@@ -68,11 +71,10 @@ programStream::programStream(const Strings& command) : complaints("ft-program-")
 		fail("cannot make a temporary file for what " + command[0] + " says: " + files::lastProblem());
 	}
 	int ends[2];
-	if(::pipe(ends) != 0) {
+	if(!process::openPipe(ends)) {
 		files::setSystemProblem();
 		fail("could not start " + command[0] + ": " + files::lastProblem());
 	}
-	for(const int end : ends) process::keepToSelf(end);
 	const int problem = start(command, ends[1], complaints.path(), program);
 	::close(ends[1]);
 	printed = ends[0];

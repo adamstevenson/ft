@@ -4,6 +4,7 @@
 #include "wording.h"
 
 #include <algorithm>
+#include <mutex>
 #include <unordered_map>
 
 namespace {
@@ -19,11 +20,17 @@ namespace {
 		return key;
 	}
 
-	// How each run of the program ended, the oldest first. A server serves one session, so the runs of its process are
-	// the session's.
-	Strings& endingsOf(const programRuns::run& run) {
+	// Adds how this run ended, and gives how each run of the program before it did, the oldest first. A server serves one
+	// session, so the runs of its process are the session's; those that end at once are counted one after the other.
+	Strings endingsBefore(const programRuns::run& run, const std::string& ending) {
+		static std::mutex guard;
 		static std::unordered_map<std::string, Strings> endings;
-		return endings[keyOf(run)];
+		const std::string key = keyOf(run);
+		const std::lock_guard<std::mutex> lock(guard);
+		Strings& known = endings[key];
+		const Strings before = known;
+		known.push_back(ending);
+		return before;
 	}
 
 	// "exit 75" of "exit 75 (0.04s, timeout 60s)".
@@ -47,12 +54,10 @@ namespace {
 }
 
 void programRuns::number(ftResult& result, const run& run, const Json& arguments) {
-	Strings& endings = endingsOf(run);
-	const Strings earlier = endings;
-	endings.push_back(endingIn(result.verdict));
+	const Strings earlier = endingsBefore(run, endingIn(result.verdict));
 	const Json& input = arguments["stdin"];
 	if(!input.isNull() && input != Json("")) return;
-	result.sessionRun = static_cast<long long>(endings.size());
+	result.sessionRun = static_cast<long long>(earlier.size()) + 1;
 	if(earlier.empty()) return;
 	result.verdict += " - run " + std::to_string(result.sessionRun) + " of " + shown(run.words) + " in this session"
 		+ earlierWords(earlier);

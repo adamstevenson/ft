@@ -23,12 +23,20 @@ struct ftResult {
 	std::optional<Strings> files;
 	// The folders a listing named, which a pipe passes on only to the tools that read folders.
 	Strings folders;
-	// What a program wrote to stderr (ft_run, ft_exec, ft_git), kept out of its data; '' for any other tool.
+	// The body before alike blocks in it were folded, '' when nothing was folded. A filter sifts it in place of body.
+	std::string unfoldedBody;
+	// What a program wrote to stderr (ft_run, ft_exec, ft_git), kept out of its data; '' for any other tool. Of a long
+	// one it is the end, and earlierErrors what came before that, which only a filter reads (cappedRun::whole).
 	std::string errors;
+	std::string earlierErrors;
 	// Whether the body shows only the first part of what a program wrote, which the data holds (cappedRun::uncut).
 	bool isCut = false;
 	// How many bytes a program wrote to stdout after those the data holds.
 	long long lostBytes = 0;
+	// How many bytes a program wrote to stderr before those that were kept.
+	long long errorsLost = 0;
+	// The folder a program of ft_run, ft_exec or ft_git ran in, '' for any other result.
+	std::string ranIn;
 	// The whole answer that refused the call or a part of it, which the advisors keep; '' for a call that did all it was
 	// asked. A reply is marked as an error only when the whole call was refused.
 	std::string refusal;
@@ -41,6 +49,9 @@ struct ftResult {
 	long long sessionRun = 0;
 	// The file this result read, as the reply names it, when it read one; joined() names it in each note.
 	std::string source;
+	// Whether the text may hold a block for each of several files, whose lines a filter then leads with their file.
+	// What a program wrote never does: its paragraphs only look so.
+	bool hasSeveralSources = false;
 	// The same answer in about so many bytes, where its tool can choose what to leave out (replyBudget).
 	std::function<ftResult(std::size_t bytes)> within;
 

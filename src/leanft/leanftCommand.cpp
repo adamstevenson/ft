@@ -35,8 +35,8 @@ namespace {
 		"  --dry-run                  shows the files as they would be, and writes nothing\n\n"
 		"Every entry of yours in settings.json stays, and a copy of the file is made before it is written.\n"
 		"\"leanft off\" takes out what leanft added and nothing else. The options are forgotten when no piece is on.\n"
-		"With --calling <program>[:<other path of it>...] it takes out only what that program added, and leaves what\n"
-		"another installation did; uninstall.sh uses it.\n";
+		"With --calling <program> it takes out only what that program added, and leaves what another installation did;\n"
+		"give it once more for each other path of the program. uninstall.sh uses it.\n";
 
 	// The options that change the command of a hook.
 	const Strings CHECK_OPTIONS = {"--check", "--sandbox", "--no-sandbox"};
@@ -90,9 +90,8 @@ int leanftCommand::run(const Strings& arguments) {
 		fail("leanft: \"" + action + "\" is none of on, off and status; leanft --help says how to call it", FT_NO_MATCH);
 	}
 	const switchCall call = switchCall::of("leanft", arguments, OPTIONS);
-	for(const std::string& option : call.options.keys()) {
-		if(isOn || option == switchCall::CALLING) continue;
-		fail("leanft: " + option + " belongs to \"leanft on\"", FT_NO_MATCH);
+	if(!isOn && !call.options.keys().empty()) {
+		fail("leanft: " + call.options.keys().front() + " belongs to \"leanft on\"", FT_NO_MATCH);
 	}
 	const Strings paths = call.pathsCalled("leanft");
 	leanftCommand command(call);
@@ -189,7 +188,7 @@ std::string leanftCommand::otherWriter() const {
 
 Strings leanftCommand::othersKept(const std::string& writer) {
 	Strings lines;
-	if(!call.options.has(switchCall::CALLING)) return lines;
+	if(call.called.empty()) return lines;
 	if(!writer.empty()) lines.push_back("  what else leanft added stays, as another program did that: " + writer);
 	Strings own;
 	for(const std::unique_ptr<leanPiece>& piece : pieces) own.push_back(piece->sharedCommand(installation));
@@ -282,7 +281,8 @@ bool leanftCommand::isCheckRefused(const Strings& asked) const {
 	bool isRefused = false;
 	for(const std::unique_ptr<leanPiece>& piece : pieces) {
 		if(!text::isOneOf(piece->name(), asked) || !text::isOneOf("--check", piece->options())) continue;
-		if(piece->sharedCommand(installation).empty()) return false;
+		const bool isTaken = piece->sharedCommand(installation).empty() || !piece->plainCommand(installation).empty();
+		if(isTaken) return false;
 		isRefused = true;
 	}
 	return isRefused;
@@ -315,11 +315,11 @@ void leanftCommand::sayTurnedOn(const Strings& asked) const {
 	for(const std::unique_ptr<leanPiece>& piece : pieces) {
 		if(!text::isOneOf(piece->name(), asked)) continue;
 		if(piece->isOn(installation)) turned.push_back(piece->name());
-		if(piece->sharedCommand(installation).empty()) {
+		const bool isShared = !piece->sharedCommand(installation).empty();
+		if(!isShared || !piece->plainCommand(installation).empty()) {
 			details.push_back("  " + piece->name() + ": " + piece->detail(installation));
-		} else {
-			details.push_back(sharedNote(*piece));
 		}
+		if(isShared) details.push_back(sharedNote(*piece));
 	}
 	if(turned.empty()) {
 		say(title() + ": nothing is turned on");

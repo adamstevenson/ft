@@ -46,7 +46,7 @@ private:
 	bool isNamed(const leanPiece& piece) const;
 	bool isToBeOn(const leanPiece& piece, const Strings& onBefore) const;
 	bool isFollowing(const leanPiece& piece) const;
-	// Whether each piece that would run the check chosen now is on in a command of the owner's, which stays as it is.
+	// Whether each piece that would run the check chosen now is on only in a command of the owner's, which stays as it is.
 	bool isCheckRefused(const Strings& asked) const;
 	std::string sharedNote(const leanPiece& piece) const;
 

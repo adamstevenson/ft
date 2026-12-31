@@ -39,6 +39,14 @@ namespace {
 		" m 43200 n -3600 o -7200 p -10800 q -14400 r -18000 s -21600 t -25200 u -28800 v -32400 w -36000 x -39600"
 		" y -43200 z 0 ";
 	constexpr std::size_t LONGEST_ABBREVIATION = 5;
+	// Those that several zones go by, first with the one of ABBREVIATIONS.
+	const std::vector<dateText::sharedZone> SHARED_ZONES = {
+		{"IST", {7200, "Israel"}, {{19800, "India"}, {3600, "Ireland"}}},
+		{"CST", {-21600, "US Central"}, {{28800, "China"}, {-18000, "Cuba"}}},
+		{"BST", {3600, "British Summer Time"}, {{21600, "Bangladesh"}}},
+		{"AST", {-14400, "Atlantic"}, {{10800, "Arabia"}}}};
+	const Strings WEEKDAYS = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+	const std::string YEAR_ALONE = "~^(?:19|20)[0-9]{2}$~";
 	// The NUL bytes put after a text, which some forms end with.
 	constexpr std::size_t PADDING = 2;
 
@@ -55,6 +63,9 @@ namespace {
 		long long seconds = 0;
 		long long microseconds = 0;
 		std::optional<long long> weekday;
+		// The weeks that "next monday" or "2 mondays" counts, in days and apart from other days, as they alone decide
+		// whether today is such a monday.
+		long long weekdayDays = 0;
 		weekdayCount counting = weekdayCount::fromTomorrow;
 		countedDays counted = countedDays::none;
 		long long workdays = 0;
@@ -77,6 +88,12 @@ namespace {
 		long long second = 0;
 		std::optional<long long> microsecond;
 		bool hasDate = false;
+		// The day of the month is written, not only the month.
+		bool hasDay = false;
+		// A weekday by its name alone, which beside a whole date says which day that is.
+		std::optional<long long> bareWeekday;
+		// An ordinal, an amount or a week is written, so that a weekday may be another than the date's.
+		bool isCounted = false;
 		// Four digits after a time are a year, so times are counted.
 		int times = 0;
 		std::optional<namedZone> zone;
@@ -91,6 +108,7 @@ namespace {
 		const dateShift& shift = date.shift;
 		return isWithin(date.year.value_or(0), FURTHEST_YEARS) && isWithin(shift.years, FURTHEST_YEARS)
 			&& isWithin(shift.months, FURTHEST_YEARS * 12) && isWithin(shift.days, FURTHEST_YEARS * 366)
+			&& isWithin(shift.weekdayDays, FURTHEST_YEARS * 366)
 			&& isWithin(shift.workdays, FURTHEST_YEARS * 366) && isWithin(shift.seconds, FURTHEST_SECONDS)
 			&& isWithin(shift.microseconds, FURTHEST_SECONDS);
 	}
@@ -160,7 +178,8 @@ namespace {
 
 	std::optional<namedZone> readZone(const std::string& written) {
 		std::string name = text::trim(written, " \t()");
-		if(text::startsWith(name, "GMT+") || text::startsWith(name, "GMT-")) name.erase(0, 3);
+		const std::string start = text::lower(name.substr(0, 4));
+		if(start == "gmt+" || start == "gmt-" || start == "utc+" || start == "utc-") name.erase(0, 3);
 		if(name.empty()) return std::nullopt;
 		if(name[0] == '+') return namedZone{clockSeconds(name.substr(1)), ""};
 		if(name[0] == '-') return namedZone{-clockSeconds(name.substr(1)), ""};
@@ -172,6 +191,25 @@ namespace {
 		const std::string canonical = zoneLookup::canonicalName(name);
 		if(canonical.empty()) return std::nullopt;
 		return namedZone{std::nullopt, canonical};
+	}
+
+	// The entry of SHARED_ZONES for a zone as written, nothing for one that is no such abbreviation.
+	std::optional<dateText::sharedZone> sharedZoneOf(const std::string& written) {
+		const std::string name = text::lower(text::trim(written, " \t()"));
+		for(const dateText::sharedZone& zone : SHARED_ZONES) {
+			if(name == text::lower(zone.name)) return zone;
+		}
+		return std::nullopt;
+	}
+
+	// "(UTC)" after "+0000", as mail programs write it: the name of an offset that is already there.
+	bool isNameOfOffset(const std::string& written, const namedZone& zone) {
+		if(!zone.offset || !text::startsWith(written, "(") || written.back() != ')') return false;
+		const std::optional<namedZone> named = readZone(written);
+		if(named && named->offset == zone.offset) return true;
+		const std::optional<dateText::sharedZone> shared = sharedZoneOf(written);
+		return shared && std::any_of(shared->others.begin(), shared->others.end(),
+			[&zone](const dateText::sharedZone::meaning& other) { return other.offset == *zone.offset; });
 	}
 
 	// Reads a text a phrase at a time: at each place the form that takes the most of it, the first of equals.
@@ -209,6 +247,7 @@ namespace {
 		bool contradictsTwelve() const;
 		void add(long long amount, const std::string& unit, weekdayCount counting);
 		void judge();
+		void judgeWeekday();
 
 		void readWritten(const regex::match& found);
 		void readMonth(const regex::match& found);
@@ -240,6 +279,14 @@ namespace {
 		subject = trimmed + std::string(PADDING, '\0');
 		readAll(trimmed.size());
 		if(check.stoppedAt) return;
+		if(regex::matches(YEAR_ALONE, trimmed)) {
+			const std::string firstDay = trimmed + "-01-01";
+			const std::string time = trimmed.substr(0, 2) + ":" + trimmed.substr(2);
+			std::string problem = "it is a year alone; write " + firstDay;
+			if(date.times > 0) problem = "it may be a year or " + time + "; write " + firstDay + " or " + time;
+			check.warnings.push_back(problem);
+			return;
+		}
 		if(date.hasDate && !date.hour) date.hour = 0;
 		judge();
 	}
@@ -256,7 +303,15 @@ namespace {
 		static const std::string SECOND = "(?<s>60|[0-5]?[0-9])";
 		static const std::string SECOND_PAIR = "(?<s>60|[0-5][0-9])";
 		static const std::string MERIDIAN = "(?<a>[AaPp])\\.?[Mm]\\.?[\\x00\\t ]";
-		static const std::string OFFSET = "(?:GMT)?[+-](?:(?:2[0-4]|[01][0-9])(?::[0-5][0-9]:(?:60|[0-5][0-9])"
+		static const std::string DAY_WORD = "(?:sun|mon|tues|wednes|thurs|fri|satur)days?|sun|mon|tue|wed|thu|fri|sat";
+		static const std::string PLAIN_UNIT = "msecs?|milliseconds?|ms|\xC2\xB5secs?|\xC2\xB5s|"
+			"microseconds?|usecs?|seconds?|secs?|minutes?|mins?"
+			"|hours?|days?|fortnights?|forthnights?|months?|years?|weekdays?|weeks";
+		static const std::string UNIT = PLAIN_UNIT + "|" + DAY_WORD;
+		static const std::string SHORT_AMOUNT = "(?<c>[+-][0-9]+)(?<u>[smhdw])(?![A-Za-z0-9])";
+		// The figures of "UTC+1 day" and "+2h" belong to an amount.
+		static const std::string OFFSET = "(?:(?i:GMT|UTC)(?![+-][0-9]+" + SPACE + "?(?i:" + PLAIN_UNIT + "|week)))?"
+			"(?![+-][0-9]+[smhdw](?![A-Za-z0-9]))[+-](?:(?:2[0-4]|[01][0-9])(?::[0-5][0-9]:(?:60|[0-5][0-9])"
 			"|[0-5][0-9](?:60|[0-5][0-9]))"
 			"|(?:2[0-4]|[01]?[0-9])(?::?[0-5]?[0-9])?)";
 		static const std::string ZONE = "(?:" + OFFSET + "|[A-Z][a-z]+(?:[_/-][A-Za-z]+)+|\\(?[A-Za-z]{1,6}\\)?)";
@@ -272,13 +327,9 @@ namespace {
 			"|jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)";
 		static const std::string MONTH_NAME = "(?<n>" + MONTH_WORD + "|VIII|VII|VI|XII|XI|IV|IX|III|II|I|V|X)";
 		static const std::string DATE_NO_YEAR = MONTH_NAME + "[ .\\t-]*" + DAY + "(?:[,.stndrh\\t ]+|\\x00)";
-		static const std::string DAY_WORD = "(?:sun|mon|tues|wednes|thurs|fri|satur)days?|sun|mon|tue|wed|thu|fri|sat";
 		static const std::string ORDINAL = "(?<r>(?i:first|second|third|fourth|fifth|sixth|seventh|"
 			"eighth|eight|ninth|tenth|eleventh"
 			"|twelfth|next|last|previous|this))";
-		static const std::string UNIT = "msecs?|milliseconds?|ms|\xC2\xB5secs?|\xC2\xB5s|"
-			"microseconds?|usecs?|seconds?|secs?|minutes?|mins?"
-			"|hours?|days?|fortnights?|forthnights?|months?|years?|weekdays?|weeks|" + DAY_WORD;
 		// "US/Eastern", "EST5EDT", "Etc/GMT+3". The figures of "Etc/GMT+3 days" belong to the days.
 		static const std::string ZONE_NAME = "(?>[a-z][a-z0-9_]*(?:[/+-][a-z0-9_]+)*)"
 			"(?!(?<=[0-9])" + SPACE + "(?:" + UNIT + "|week))";
@@ -355,6 +406,7 @@ namespace {
 			{anchored(DATE_AND_HOUR + MINUTE + "[:.]" + SECOND_PAIR + "(?=" + SPACE + "?" + ZONE + ")"),
 				&phraseReader::readWritten},
 			{anyCase("(?<c>[+-]*[ \\t]*[0-9]+)" + SPACE + "?(?<u>" + UNIT + "|week)"), &phraseReader::readAmount},
+			{anchored(SHORT_AMOUNT), &phraseReader::readAmount},
 			{anchored("[.,\\x00\\n]|" + SPACE), &phraseReader::readNow},
 			// The last, as looking for a name may read every zone file: it gets only words no other form takes whole.
 			{anyCase(ZONE_NAME), &phraseReader::readZonePhrase, true},
@@ -401,7 +453,19 @@ namespace {
 			check.warnings.push_back("there is no such date");
 		} else if(date.times > 0 && !isTime) {
 			check.warnings.push_back("there is no such time");
+		} else {
+			judgeWeekday();
 		}
+	}
+
+	// "Mon, 08 Dec 2026" names a tuesday; read as a phrase it would be the monday after.
+	void phraseReader::judgeWeekday() {
+		if(!date.bareWeekday || date.isCounted || !date.hasDay || !date.year) return;
+		const long long actual = weekdayOf(*date.year, *date.month, *date.day);
+		if(actual == *date.bareWeekday) return;
+		check.warnings.push_back(text::format("%04lld-%02lld-%02lld is a ", *date.year, *date.month, *date.day)
+			+ WEEKDAYS[static_cast<std::size_t>(actual)] + ", not a "
+			+ WEEKDAYS[static_cast<std::size_t>(*date.bareWeekday)]);
 	}
 
 	long long phraseReader::numberOf(const regex::match& found, const std::string& group) {
@@ -433,7 +497,10 @@ namespace {
 		if(!found.named("m").empty()) date.month = numberOf(found, "m");
 		if(!found.named("n").empty()) date.month = monthNumber(text::lower(found.named("n")));
 		date.day = 1;
-		if(!found.named("d").empty()) date.day = numberOf(found, "d");
+		if(!found.named("d").empty()) {
+			date.day = numberOf(found, "d");
+			date.hasDay = true;
+		}
 		const std::string& year = found.named("y");
 		if(year.empty()) return;
 		date.year = numberOf(found, "y");
@@ -461,6 +528,7 @@ namespace {
 	void phraseReader::takeZone(const std::string& written) {
 		check.namesZone = true;
 		date.zone = readZone(written);
+		check.shared = sharedZoneOf(written);
 		if(!date.zone) isRefused = true;
 	}
 
@@ -474,6 +542,7 @@ namespace {
 		if(date.hasDate) isRefused = true;
 		date.hasDate = true;
 		date.month = monthNumber(text::lower(found.named("n")));
+		date.day = 1;
 	}
 
 	void phraseReader::readYear(const regex::match& found) {
@@ -503,7 +572,8 @@ namespace {
 		if(!found.named("d").empty()) day = numberOf(found, "d");
 		long long beforeWeekOne = weekdayOf(*date.year, 1, 1);
 		if(beforeWeekOne > 4) beforeWeekOne -= 7;
-		date.shift.days = (numberOf(found, "c") - 1) * 7 + day - beforeWeekOne;
+		date.shift.days += (numberOf(found, "c") - 1) * 7 + day - beforeWeekOne;
+		date.isCounted = true;
 	}
 
 	void phraseReader::readEpoch(const regex::match& found) {
@@ -527,13 +597,14 @@ namespace {
 		check.namesZone = true;
 	}
 
-	// A second zone is passed over with a warning, and a third is refused.
+	// A second zone is passed over, with a warning unless it only names the offset before it, and a third is refused.
 	void phraseReader::readZonePhrase(const regex::match& found) {
 		if(!date.zone) {
 			takeZone(found[0]);
 			isZoneAlone = found.length() + PADDING == subject.size();
 			return;
 		}
+		if(isNameOfOffset(found[0], *date.zone)) return;
 		if(!check.warnings.empty()) isRefused = true;
 		check.warnings.push_back("it names two time zones");
 	}
@@ -543,8 +614,10 @@ namespace {
 	void phraseReader::readDayWord(const regex::match& found) {
 		startDay();
 		const std::string word = text::lower(found[0]);
-		if(word == "yesterday") date.shift.days = -1;
-		if(word == "tomorrow") date.shift.days = 1;
+		if(word == "today") return;
+		date.isCounted = true;
+		if(word == "yesterday") date.shift.days--;
+		if(word == "tomorrow") date.shift.days++;
 	}
 
 	void phraseReader::readNoon(const regex::match&) {
@@ -569,6 +642,7 @@ namespace {
 	}
 
 	void phraseReader::readMonthEdge(const regex::match& found) {
+		date.isCounted = true;
 		date.shift.edge = monthEdge::first;
 		if(text::lower(found.named("r")) == "last") date.shift.edge = monthEdge::last;
 	}
@@ -585,12 +659,14 @@ namespace {
 
 	void phraseReader::readWeekday(const regex::match& found) {
 		startDay();
+		date.bareWeekday = weekdayNumber(text::lower(found.named("u")));
 		// "weekday" alone names no day of its own and is read as monday.
-		date.shift.weekday = weekdayNumber(text::lower(found.named("u"))).value_or(1);
+		date.shift.weekday = date.bareWeekday.value_or(1);
 		if(date.shift.counting != weekdayCount::withinWeek) date.shift.counting = weekdayCount::fromToday;
 	}
 
 	void phraseReader::readWeekPhrase(const regex::match& found) {
+		date.isCounted = true;
 		date.shift.days += ordinalNumber(text::lower(found.named("r"))) * 7;
 		date.shift.counting = weekdayCount::withinWeek;
 		if(!date.shift.weekday) date.shift.weekday = 1;
@@ -613,14 +689,15 @@ namespace {
 	}
 
 	void phraseReader::add(long long amount, const std::string& unit, weekdayCount counting) {
-		static const orderedMap<std::string, long long> SECONDS = {{"sec", 1}, {"second", 1}, {"min", 60},
-			{"minute", 60}, {"hour", 3600}};
-		static const orderedMap<std::string, long long> DAYS = {{"day", 1}, {"week", 7}, {"fortnight", 14},
-			{"forthnight", 14}};
+		static const orderedMap<std::string, long long> SECONDS = {{"s", 1}, {"sec", 1}, {"second", 1}, {"m", 60},
+			{"min", 60}, {"minute", 60}, {"h", 3600}, {"hour", 3600}};
+		static const orderedMap<std::string, long long> DAYS = {{"d", 1}, {"day", 1}, {"w", 7}, {"week", 7},
+			{"fortnight", 14}, {"forthnight", 14}};
 		static const orderedMap<std::string, long long> MICROSECONDS = {{"ms", 1000}, {"msec", 1000}, {"millisecond", 1000},
 			{"\xC2\xB5s", 1}, {"\xC2\xB5sec", 1}, {"usec", 1}, {"microsecond", 1}};
+		date.isCounted = true;
 		std::string single = unit;
-		if(unit.back() == 's' && !MICROSECONDS.has(unit)) single.pop_back();
+		if(unit.size() > 1 && unit.back() == 's' && !MICROSECONDS.has(unit)) single.pop_back();
 		const long long seconds = SECONDS.get(single);
 		const long long days = DAYS.get(single);
 		const long long microseconds = MICROSECONDS.get(single);
@@ -645,7 +722,7 @@ namespace {
 		shift.counting = counting;
 		long long weeks = amount;
 		if(amount > 0) weeks--;
-		shift.days += weeks * 7;
+		shift.weekdayDays += weeks * 7;
 	}
 
 	void phraseReader::readAgo(const regex::match&) {
@@ -653,6 +730,7 @@ namespace {
 		shift.years = -shift.years;
 		shift.months = -shift.months;
 		shift.days = -shift.days;
+		shift.weekdayDays = -shift.weekdayDays;
 		shift.seconds = -shift.seconds;
 		shift.microseconds = -shift.microseconds;
 		shift.workdays = -shift.workdays;
@@ -706,8 +784,8 @@ namespace {
 			return;
 		}
 		long long ahead = wanted - today;
-		const bool isPast = shift.days < 0 && ahead < 0;
-		const bool isTaken = shift.days >= 0 && ahead <= -static_cast<long long>(shift.counting);
+		const bool isPast = shift.weekdayDays < 0 && ahead < 0;
+		const bool isTaken = shift.weekdayDays >= 0 && ahead <= -static_cast<long long>(shift.counting);
 		if(isPast || isTaken) ahead += 7;
 		time.day += ahead;
 	}
@@ -745,7 +823,7 @@ namespace {
 		time.settle();
 		if(shift.weekday) moveToWeekday(time, shift);
 		time.settle();
-		time.day += shift.days;
+		time.day += shift.days + shift.weekdayDays;
 		time.month += shift.months;
 		time.year += shift.years;
 		moveToEdge(time, shift.edge);
@@ -788,6 +866,27 @@ namespace {
 		if(!date.hour && clockAt(onSameOffset, zone).offset == clock.offset) return onSameOffset;
 		return epochIn(time, zone.name);
 	}
+
+	// What a date means before the hours and less that its text adds.
+	struct placedDate {
+		calendarTime time;
+		namedZone zone;
+		long long epoch = 0;
+	};
+
+	placedDate placed(const writtenDate& date, long long now, const std::string& zone) {
+		placedDate place;
+		place.zone = date.zone.value_or(namedZone{std::nullopt, zone});
+		const wallClock::moment clock = clockAt(now, place.zone);
+		place.time = filled(date, clock);
+		apply(date.shift, place.time);
+		place.epoch = epochOn(place.time, date, clock, place.zone);
+		return place;
+	}
+
+	std::string clockText(long long clockSeconds) {
+		return wallClock::format("x-m-d H:i:s", clockSeconds, "UTC");
+	}
 }
 
 dateText::check dateText::checked(std::string_view text) {
@@ -804,16 +903,20 @@ std::optional<std::string> dateText::zoneAlone(std::string_view text) {
 	return written;
 }
 
-std::optional<long long> dateText::epochOf(std::string_view text, long long now, const std::string& zone) {
+std::optional<dateText::instant> dateText::instantOf(std::string_view text, long long now, const std::string& zone) {
 	const phraseReader reader(text);
 	if(reader.check.stoppedAt || !reader.check.warnings.empty()) return std::nullopt;
 	const writtenDate& date = reader.date;
-	const namedZone readIn = date.zone.value_or(namedZone{std::nullopt, zone});
-	const wallClock::moment clock = clockAt(now, readIn);
-	calendarTime time = filled(date, clock);
-	apply(date.shift, time);
 	const long long microseconds = date.microsecond.value_or(0) + date.shift.microseconds;
-	return epochOn(time, date, clock, readIn) + date.shift.seconds + quotientBelow(microseconds, SECOND_MICROSECONDS);
+	const long long carriedSeconds = quotientBelow(microseconds, SECOND_MICROSECONDS);
+	return instant{placed(date, now, zone).epoch + date.shift.seconds + carriedSeconds,
+		microseconds - carriedSeconds * SECOND_MICROSECONDS};
+}
+
+std::optional<long long> dateText::epochOf(std::string_view text, long long now, const std::string& zone) {
+	const std::optional<instant> meant = instantOf(text, now, zone);
+	if(!meant) return std::nullopt;
+	return meant->epoch;
 }
 
 std::optional<long long> dateText::repeatedAt(std::string_view text, long long first, const std::string& zone) {
@@ -825,6 +928,18 @@ std::optional<long long> dateText::repeatedAt(std::string_view text, long long f
 	const long long second = first + clockAt(first, readIn).offset - offsetAfter;
 	if(second <= first || clockAt(second, readIn).offset != offsetAfter) return std::nullopt;
 	return second;
+}
+
+std::optional<dateText::skippedTime> dateText::skippedIn(std::string_view text, long long now, const std::string& zone) {
+	const phraseReader reader(text);
+	if(reader.check.stoppedAt || !reader.check.warnings.empty()) return std::nullopt;
+	const writtenDate& date = reader.date;
+	const placedDate place = placed(date, now, zone);
+	if(!date.hour || place.zone.offset) return std::nullopt;
+	const long long written = epochIn(place.time, "UTC");
+	const long long taken = place.epoch + clockAt(place.epoch, place.zone).offset;
+	if(taken == written) return std::nullopt;
+	return skippedTime{clockText(written), clockText(taken)};
 }
 
 std::optional<long long> dateText::epochOf(std::string_view text) {

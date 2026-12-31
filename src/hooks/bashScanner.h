@@ -101,6 +101,8 @@ private:
 		runHolder current;
 		std::optional<std::size_t> call;
 		std::optional<std::size_t> wordStart;
+		// Only the first [ of a word can be that of name[...], so the word is looked through once.
+		bool hasBracketInWord = false;
 		std::optional<std::size_t> lastCall;
 		bool isAtProgram = true;
 		bool isNamingFunction = false;

@@ -21,7 +21,9 @@ public:
 	Strings programs;
 
 private:
-	void read(const std::string& command, const Strings& known, int level);
+	int textsRead = 0;
+
+	void read(const std::string& command, const Strings& known);
 	void note(const bashReading& reading, const shellCall& call, const Strings& known);
 };
 

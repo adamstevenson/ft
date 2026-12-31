@@ -6,15 +6,19 @@
 #include "temporaryFile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
+#include <new>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #ifdef __linux__
@@ -34,13 +38,29 @@ namespace {
 	// How long a copy of this process may take to remove its files once it is asked to end. It needs a few milliseconds,
 	// but a busy machine may give it no processor for a second and more.
 	constexpr int LONGEST_CLEANUP_MILLISECONDS = 5000;
+	// How long a program may take to end once it was killed. One that this process may not kill is left running then.
+	constexpr int LONGEST_STOP_MILLISECONDS = 2000;
+	// How long this process, once it is to end, waits for the threads that stop their children.
+	constexpr std::chrono::seconds LONGEST_ENDING(10);
 	// The shell's exit codes for a program that cannot be started.
 	constexpr int NOT_EXECUTABLE = 126;
 	constexpr int NOT_FOUND = 127;
+	// Guarded by sharedState(), as outputProblem is.
 	std::string pendingOutput;
 	// Why stdout could not be written, '' while it can be.
 	std::string outputProblem;
 	std::string programPath;
+	thread_local const process::childWatcher* watcher = nullptr;
+
+	using stateHeld = std::lock_guard<std::recursive_mutex>;
+
+	// A program that could not be stopped, and who is to be told once it has ended: nullptr for nobody.
+	struct leftChild {
+		pid_t pid;
+		const process::childWatcher* watcher;
+	};
+	// Guarded by sharedState(). A copy of this process has none.
+	std::vector<leftChild> leftChildren;
 
 	void closeEnd(int& descriptor) {
 		if(descriptor >= 0) ::close(descriptor);
@@ -59,11 +79,9 @@ namespace {
 
 		bool open() {
 			int ends[2];
-			if(::pipe(ends) != 0) return false;
+			if(!process::openPipe(ends)) return false;
 			read = ends[0];
 			write = ends[1];
-			process::keepToSelf(read);
-			process::keepToSelf(write);
 			return true;
 		}
 
@@ -101,6 +119,24 @@ namespace {
 		for(const std::string& text : texts) pointers.push_back(const_cast<char*>(text.c_str()));
 		pointers.push_back(nullptr);
 		return pointers;
+	}
+
+	// The path as the system finds it from the folder; '' for the current one.
+	std::string placedIn(const std::string& folder, const std::string& path) {
+		if(text::startsWith(path, "/")) return path;
+		std::string start = folder;
+		if(!text::startsWith(start, "/")) {
+			start = files::currentFolder();
+			// One that was removed has no path, but its files can still be named from it.
+			if(start.empty()) start = ".";
+			if(!folder.empty()) start += "/" + folder;
+		}
+		if(path.empty() || path == ".") return start;
+		return start + "/" + path;
+	}
+
+	bool isProgram(const std::string& path) {
+		return files::isFile(path) && files::isExecutable(path);
 	}
 
 	// What a write to a pipe that nobody reads, or past the largest size a file may have, sends. It would end the
@@ -148,44 +184,117 @@ namespace {
 		::kill(child, SIGKILL);
 	}
 
-	// What endWithReader() set up; no function for a process that never called it.
-	std::function<void(pid_t, int)> treeSignaller;
-	pipePair signalsCaught;
-	volatile std::sig_atomic_t isFollowing = 0;
+	// What endWithReader() set up. A thread of its own waits for the reason to end, tells the followers and ends the
+	// process once they have stopped their children.
+	struct endingWatch {
+		std::function<void(pid_t, int)> signalTree;
+		// The numbers of the signals that were caught.
+		pipePair caught;
+		// Readable from the moment the process is to end, as nobody takes out what is written there.
+		pipePair announced;
+		// How many threads have a child they stop before that.
+		std::atomic<int> followers = 0;
+	};
 
-	// While a child is followed its follower is told, as only that can stop the child.
+	// None for a process that never called endWithReader(). It is never destroyed, as its thread lasts as long as the
+	// process does.
+	std::atomic<endingWatch*> ownWatch = nullptr;
+
+	// A pipe too full for another one holds enough signals to end by.
 	void catchSignal(int signal) {
 		const int problem = errno;
 		const char number = static_cast<char>(signal);
-		if(isFollowing == 0 || ::write(signalsCaught.write, &number, 1) != 1) temporaryFile::removeAllAndEnd(signal);
+		[[maybe_unused]] const ssize_t written = ::write(ownWatch.load()->caught.write, &number, 1);
 		errno = problem;
 	}
 
-	// 0 for none.
-	int caughtSignal() {
-		char number = 0;
-		if(::read(signalsCaught.read, &number, 1) != 1) return 0;
-		return number;
+	// Waits for a signal, or for the loss of the reader of stdout, which counts as a SIGPIPE.
+	int reasonToEnd(const endingWatch& watch) {
+		int readerEnd = STDOUT_FILENO;
+		while(true) {
+			struct pollfd ends[] = {{watch.caught.read, POLLIN, 0}, {readerEnd, 0, 0}};
+			if(::poll(ends, 2, -1) < 0) continue;
+			char number = 0;
+			if(::read(watch.caught.read, &number, 1) == 1) return number;
+			if((ends[1].revents & (POLLERR | POLLHUP)) != 0) return SIGPIPE;
+			// An end that is not open has no reader to lose.
+			if(ends[1].revents != 0) readerEnd = -1;
+		}
 	}
 
-	void startFollowing() {
-		if(treeSignaller) isFollowing = 1;
+	// Leaves sharedState() to this thread, so nobody starts another child, unless the time is up first.
+	void awaitFollowers(const endingWatch& watch) {
+		const auto latest = std::chrono::steady_clock::now() + LONGEST_ENDING;
+		while(std::chrono::steady_clock::now() < latest) {
+			if(process::sharedState().try_lock()) {
+				if(watch.followers == 0) return;
+				process::sharedState().unlock();
+			}
+			::poll(nullptr, 0, LOOK_MILLISECONDS);
+		}
 	}
 
-	// A signal caught as the child ended is acted on here.
-	void endFollowing() {
-		isFollowing = 0;
-		const int signal = caughtSignal();
-		if(signal != 0) temporaryFile::removeAllAndEnd(signal);
+	[[noreturn]] void endWhenTold(const endingWatch& watch) {
+		const int signal = reasonToEnd(watch);
+		// Without the word to them the followers do not stop their children, and there is nothing to wait for.
+		if(writeOut(watch.announced.write, ".")) awaitFollowers(watch);
+		temporaryFile::removeAllAndEnd(signal);
 	}
 
-	// A copy of this process ends by a signal like any other.
+	// A thread that has a child, or is about to start one, is counted while this lives.
+	class follower {
+	public:
+		follower() : watch(ownWatch) {
+			if(watch != nullptr) watch->followers++;
+		}
+		~follower() {
+			if(watch != nullptr) watch->followers--;
+		}
+		follower(const follower&) = delete;
+		follower& operator=(const follower&) = delete;
+
+		// Readable once the process is to end; -1 where nobody tells.
+		int wakingEnd() const {
+			if(watch == nullptr) return -1;
+			return watch->announced.read;
+		}
+
+		// These two are only for one that was woken.
+		void signalTree(pid_t child, int signal) const { watch->signalTree(child, signal); }
+
+		[[noreturn]] void leave() const {
+			watch->followers--;
+			endingSignals::awaitEnd();
+		}
+
+	private:
+		endingWatch* watch;
+	};
+
+	// A copy of this process ends by a signal like any other. It does not have the thread, which may have been at any
+	// point, so only the ends of the pipes are given up.
 	void forgetReader() {
-		if(!treeSignaller) return;
+		endingWatch* const watch = ownWatch;
+		if(watch == nullptr) return;
 		endingSignals::release();
-		signalsCaught.close();
-		treeSignaller = nullptr;
-		isFollowing = 0;
+		ownWatch = nullptr;
+		watch->caught.close();
+		watch->announced.close();
+	}
+
+	// A copy does not become another program, which would close what is not for it: it would keep the pipes of other
+	// threads open, and who reads one of them would wait for its end.
+	void closeAllButStreams() {
+		constexpr int FIRST = STDERR_FILENO + 1;
+#ifdef SYS_close_range
+		if(::syscall(SYS_close_range, FIRST, ~0U, 0) == 0) return;
+#endif
+		std::optional<Strings> open = files::names("/proc/self/fd");
+		if(!open) open = files::names("/dev/fd");
+		for(const std::string& name : open.value_or(Strings())) {
+			const int descriptor = static_cast<int>(text::toInteger(name));
+			if(descriptor >= FIRST) ::close(descriptor);
+		}
 	}
 
 	// Tells when a child has ended, and leaves its exit code to be asked for.
@@ -225,9 +334,10 @@ namespace {
 	// Moves bytes both ways until the child ends or the time is up.
 	class conversation {
 	public:
-		// The call and the result must outlive the conversation.
-		conversation(const process::call& call, process::result& result, int inputEnd, int outputEnd, int errorsEnd)
-			: call(call), takeOutput(call.takeOutput), takeErrors(call.takeErrors),
+		// The call, the result and the follower must outlive the conversation.
+		conversation(const process::call& call, process::result& result, const follower& follows, int inputEnd,
+			int outputEnd, int errorsEnd)
+			: call(call), follows(follows), takeOutput(call.takeOutput), takeErrors(call.takeErrors),
 				inputEnd(inputEnd), outputEnd(outputEnd), errorsEnd(errorsEnd) {
 			if(call.input) input = *call.input;
 			if(!takeOutput) takeOutput = takerInto(result.output);
@@ -247,16 +357,14 @@ namespace {
 		bool lastsUntilEndOf(pid_t child) {
 			const childEnd end(child);
 			const auto started = std::chrono::steady_clock::now();
-			int readerEnd = -1;
-			if(treeSignaller) readerEnd = STDOUT_FILENO;
-			enum { OUTPUT, ERRORS, INPUT, CHILD, READER, SIGNALS, COUNT };
+			enum { OUTPUT, ERRORS, INPUT, CHILD, ENDING, COUNT };
 			while(true) {
 				const std::chrono::duration<double> spent = std::chrono::steady_clock::now() - started;
 				if(call.timeout > 0 && spent.count() >= call.timeout) return end.hasCome();
 				struct pollfd ends[COUNT] = {{outputEnd, POLLIN, 0}, {errorsEnd, POLLIN, 0}, {inputEnd, POLLOUT, 0},
-					{end.wakingEnd(), POLLIN, 0}, {readerEnd, 0, 0}, {signalsCaught.read, POLLIN, 0}};
+					{end.wakingEnd(), POLLIN, 0}, {follows.wakingEnd(), POLLIN, 0}};
 				if(::poll(ends, COUNT, longestWait(spent.count(), end)) < 0) continue;
-				if(ends[READER].revents != 0 || ends[SIGNALS].revents != 0) endWith(child, end);
+				if(ends[ENDING].revents != 0) endWith(child, end);
 				if(ends[OUTPUT].revents != 0) receive(outputEnd, takeOutput);
 				if(ends[ERRORS].revents != 0) receive(errorsEnd, takeErrors);
 				if(ends[INPUT].revents != 0) send();
@@ -273,6 +381,7 @@ namespace {
 
 	private:
 		const process::call& call;
+		const follower& follows;
 		taker takeOutput;
 		taker takeErrors;
 		std::string_view input;
@@ -289,18 +398,17 @@ namespace {
 			return static_cast<int>(longest);
 		}
 
-		// Stops the child, then ends this process by the signal it caught, or as one whose reader has gone.
-		void endWith(pid_t child, const childEnd& end) const {
+		// Stops the child of a process that is to end. This thread does not go on, or it would answer with what a
+		// stopped child left.
+		[[noreturn]] void endWith(pid_t child, const childEnd& end) const {
 			const bool isCopy = call.command.empty();
 			if(isCopy) {
-				treeSignaller(child, SIGTERM);
+				follows.signalTree(child, SIGTERM);
 				end.awaitFor(LONGEST_CLEANUP_MILLISECONDS);
 			}
-			treeSignaller(child, SIGKILL);
+			follows.signalTree(child, SIGKILL);
 			stop(child, call);
-			int signal = caughtSignal();
-			if(signal == 0) signal = SIGPIPE;
-			temporaryFile::removeAllAndEnd(signal);
+			follows.leave();
 		}
 
 		// How many bytes it took. The end is closed once nothing more can come through it.
@@ -330,8 +438,51 @@ namespace {
 		}
 	};
 
+	void tell(const std::function<void(pid_t)>& listener, pid_t child) {
+		if(listener) listener(child);
+	}
+
+	// The exit code stays there for endOf().
+	void awaitEndOf(pid_t child) {
+		siginfo_t ended = {};
+		while(::waitid(P_PID, static_cast<id_t>(child), &ended, WEXITED | WNOWAIT) != 0 && errno == EINTR) continue;
+	}
+
+	// Whether it has ended soon after.
+	bool isStopped(pid_t child, const process::call& call) {
+		stop(child, call);
+		const childEnd end(child);
+		end.awaitFor(LONGEST_STOP_MILLISECONDS);
+		return end.hasCome();
+	}
+
+	void leaveRunning(pid_t child) {
+		const stateHeld held(process::sharedState());
+		leftChildren.push_back({child, watcher});
+	}
+
+	// Asks for the exit codes of those left that have ended meanwhile, or their pids would never be free again. One with
+	// a watcher waits for the thread which that one watches.
+	void collectLeft() {
+		std::vector<leftChild> ended;
+		{
+			const stateHeld held(process::sharedState());
+			const auto first = std::partition(leftChildren.begin(), leftChildren.end(), [](const leftChild& left) {
+				const bool isOurs = left.watcher == nullptr || left.watcher == watcher;
+				return !isOurs || !process::hasEnded(left.pid);
+			});
+			ended.assign(first, leftChildren.end());
+			leftChildren.erase(first, leftChildren.end());
+		}
+		for(const leftChild& left : ended) {
+			if(left.watcher != nullptr) tell(left.watcher->ended, left.pid);
+			process::endOf(left.pid);
+		}
+	}
+
 	// Starts the work in a process of its own and talks with it, as the call says, until it ends or the time is up.
 	process::result talkWith(const std::function<int()>& work, const process::call& call) {
+		collectLeft();
 		process::result result;
 		pipePair input;
 		pipePair output;
@@ -343,25 +494,38 @@ namespace {
 		process::streams streams = {input.read, output.write, errors.write};
 		if(call.inputFile >= 0) streams.input = call.inputFile;
 		if(call.mergesErrors) streams.errors = output.write;
+		// From before the start, so this process does not end between that and the first look at the child.
+		const follower follows;
 		const pid_t parent = ::getpid();
 		const pid_t child = process::start(streams, [&]() {
 			process::endWithParent(parent);
-			if(call.leadsGroup) ::setpgid(0, 0);
-			for(pipePair* pair : {&input, &output, &errors}) pair->close();
+			if(call.leadsGroup && ::setsid() < 0) {
+				console::err(std::string("cannot start a session: ") + std::strerror(errno) + "\n");
+				return NOT_EXECUTABLE;
+			}
+			// A program keeps what this process was given for it, such as the /dev/fd/63 of a shell.
+			if(call.command.empty()) closeAllButStreams();
 			return work();
 		});
 		closeEnd(input.read);
 		closeEnd(output.write);
 		closeEnd(errors.write);
-		conversation talk(call, result, std::exchange(input.write, -1), std::exchange(output.read, -1),
+		conversation talk(call, result, follows, std::exchange(input.write, -1), std::exchange(output.read, -1),
 			std::exchange(errors.read, -1));
 		if(child < 0) return result;
 		result.started = true;
-		startFollowing();
+		result.pid = child;
+		if(watcher != nullptr) tell(watcher->started, child);
 		result.timedOut = !talk.lastsUntilEndOf(child);
-		if(result.timedOut) stop(child, call);
+		if(result.timedOut) result.stillRuns = !isStopped(child, call);
+		if(result.stillRuns) {
+			leaveRunning(child);
+			talk.takeRest();
+			return result;
+		}
+		awaitEndOf(child);
+		if(watcher != nullptr) tell(watcher->ended, child);
 		const process::ending ending = process::endOf(child);
-		endFollowing();
 		talk.takeRest();
 		result.exit = ending.exit;
 		result.signal = ending.signal;
@@ -392,7 +556,7 @@ void process::begin(const std::string& startedAs) {
 process::result process::run(const call& call) {
 	std::string program;
 	if(!call.command.empty()) program = call.command[0];
-	if(find(program).empty()) {
+	if(find(program, call.folder).empty()) {
 		files::setProblem("no program " + program + " on PATH");
 		return result();
 	}
@@ -411,11 +575,21 @@ process::result process::runCopy(const std::function<int()>& work, const std::st
 }
 
 pid_t process::start(const streams& streams, const std::function<int()>& work) {
+	std::unique_lock<std::recursive_mutex> held(sharedState());
 	console::flush();
+	// A signal for the copy waits until it has none of the handlers that speak for this process.
+	const endingSignals::allHeld untilSettled;
 	const pid_t child = ::fork();
 	if(child < 0) files::setSystemProblem();
 	if(child != 0) return child;
+	// It is held by the thread that made the copy, and the only thread here has another number, so it could neither give
+	// it back nor take it. This never leaves the scopes it is in, so nothing gives back the old one.
+	held.release();
+	new (&sharedState()) std::recursive_mutex;
+	watcher = nullptr;
+	leftChildren.clear();
 	forgetReader();
+	endingSignals::holdNone();
 	::dup2(streams.input, STDIN_FILENO);
 	::dup2(streams.output, STDOUT_FILENO);
 	::dup2(streams.errors, STDERR_FILENO);
@@ -461,19 +635,25 @@ process::ending process::endingOf(int status) {
 	return ending;
 }
 
-std::string process::find(const std::string& name) {
+std::string process::find(const std::string& name, const std::string& folder) {
 	if(text::contains(name, "/")) {
-		if(files::isFile(name) && files::isExecutable(name)) return name;
+		std::string path = name;
+		if(!folder.empty()) path = placedIn(folder, name);
+		if(isProgram(path)) return path;
 		return "";
 	}
-	for(const std::string& folder : text::split(":", environmentValue("PATH"))) {
-		const std::string path = folder + "/" + name;
-		if(!name.empty() && files::isFile(path) && files::isExecutable(path)) return path;
+	const std::string entries = environmentValue("PATH");
+	// Without a PATH there is no entry, not one that is empty.
+	if(name.empty() || entries.empty()) return "";
+	for(const std::string& entry : text::split(":", entries)) {
+		const std::string path = placedIn(folder, entry) + "/" + name;
+		if(isProgram(path)) return path;
 	}
 	return "";
 }
 
 std::string process::environmentValue(const std::string& name) {
+	const stateHeld held(sharedState());
 	const char* value = std::getenv(name.c_str());
 	if(value == nullptr) return "";
 	return value;
@@ -489,11 +669,18 @@ const std::string& process::ownPath() {
 }
 
 void process::endWithReader(const std::function<void(pid_t root, int signal)>& signalTree) {
-	if(!signalsCaught.open()) return;
-	for(const int end : {signalsCaught.read, signalsCaught.write}) {
+	auto prepared = std::make_unique<endingWatch>();
+	prepared->signalTree = signalTree;
+	if(!prepared->caught.open() || !prepared->announced.open()) return;
+	for(const int end : {prepared->caught.read, prepared->caught.write}) {
 		if(::fcntl(end, F_SETFL, O_NONBLOCK) != 0) return;
 	}
-	treeSignaller = signalTree;
+	// The thread blocks every signal, so a handler never runs on it.
+	const endingSignals::allHeld untilWatched;
+	const endingWatch& watch = *prepared;
+	// Where the system allows no other thread, a signal ends the process as one that never called this.
+	if(failureOf([&watch]() { std::thread([&watch]() { endWhenTold(watch); }).detach(); })) return;
+	ownWatch = prepared.release();
 	endingSignals::catchWith(catchSignal);
 }
 
@@ -501,18 +688,66 @@ void process::keepToSelf(int descriptor) {
 	::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
 }
 
+bool process::openPipe(int (&ends)[2]) {
+#ifdef __APPLE__
+	// There is no pipe2(), so at least no copy is made in between.
+	const stateHeld held(sharedState());
+	if(::pipe(ends) != 0) return false;
+	for(const int end : ends) keepToSelf(end);
+	return true;
+#else
+	return ::pipe2(ends, O_CLOEXEC) == 0;
+#endif
+}
+
+void process::watchChildren(const childWatcher* told) {
+	if(told == watcher) return;
+	if(watcher != nullptr) {
+		// It may be gone by the time that those it knows of end.
+		const stateHeld held(sharedState());
+		for(leftChild& left : leftChildren) {
+			if(left.watcher == watcher) left.watcher = nullptr;
+		}
+	}
+	watcher = told;
+}
+
+// Never destroyed, as other threads may still run while the program ends.
+#ifdef __GTHREAD_RECURSIVE_MUTEX_INIT
+// Ready before any code runs, as the setup of every static inside a function takes it. See staticSetup.cpp.
+static constinit std::recursive_mutex commonState;
+static_assert(std::is_trivially_destructible_v<std::recursive_mutex>, "it has to outlive every thread");
+
+std::recursive_mutex& process::sharedState() {
+	return commonState;
+}
+#else
+std::recursive_mutex& process::sharedState() {
+	static std::recursive_mutex& state = *new std::recursive_mutex;
+	return state;
+}
+#endif
+
 void process::become(const std::string& path, const Strings& arguments) {
+	// execvp() would look for it on PATH.
+	if(!text::contains(path, "/")) {
+		errno = ENOENT;
+		files::setSystemProblem();
+		return;
+	}
+	const stateHeld held(sharedState());
 	console::flush();
 	temporaryFile::removeAll();
 	Strings command = arguments;
 	command.insert(command.begin(), path);
 	heedWriteSignals();
-	::execv(path.c_str(), pointersTo(command).data());
+	::execvp(path.c_str(), pointersTo(command).data());
 	files::setSystemProblem();
 	ignoreWriteSignals();
 }
 
 void console::out(std::string_view text) {
+	const stateHeld held(process::sharedState());
 	if(pendingOutput.size() + text.size() > OUTPUT_BUFFER) flush();
 	if(text.size() >= OUTPUT_BUFFER) {
 		writeOutput(text);
@@ -527,11 +762,13 @@ void console::err(std::string_view text) {
 }
 
 void console::flush() {
+	const stateHeld held(process::sharedState());
 	writeOutput(pendingOutput);
 	pendingOutput.clear();
 }
 
 int console::finish(const std::string& program, int exitCode) {
+	const stateHeld held(process::sharedState());
 	flush();
 	if(outputProblem.empty()) return exitCode;
 	err(program + ": cannot write the output: " + outputProblem + "\n");

@@ -17,6 +17,11 @@ namespace {
 		return "1" + std::string(static_cast<std::size_t>(exponent), '0');
 	}
 
+	bool isZero(std::string_view written) {
+		const std::string_view digits = written.substr(0, written.find_first_of("eE"));
+		return text::contains(digits, "0") && digits.find_first_not_of("+-.0") == text::npos;
+	}
+
 	// The number after the e, which is left out of the text.
 	std::optional<int> takenExponent(std::string_view& written) {
 		const std::size_t mark = written.find_first_of("eE");
@@ -33,6 +38,8 @@ namespace {
 }
 
 std::optional<exactDecimal> exactDecimal::in(std::string_view written) {
+	// Of any form, as .00 and 0e99 are.
+	if(isZero(written)) return exactDecimal();
 	const std::optional<int> exponent = takenExponent(written);
 	if(!exponent) return std::nullopt;
 	std::string sign;

@@ -312,7 +312,7 @@ std::string programExec::located(const Strings& line, const std::string& base, c
 		if(process::find(file).empty()) fail(tool + ": " + file + " is not there or cannot be run");
 		return file;
 	}
-	const std::string path = process::find(program);
+	const std::string path = process::find(program, base);
 	if(path.empty()) fail(tool + ": " + program + " is not installed here (not on PATH)");
 	return path;
 }

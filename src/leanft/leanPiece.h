@@ -23,9 +23,10 @@ public:
 	virtual void turnOff(leanInstallation& installation) const = 0;
 	// Whether it is a hook of settings.json, whose command names the program it is of.
 	virtual bool isHook() const { return false; }
-	// Of a hook: the first command that runs it, and one of the owner's that does so beside other work, which nothing
-	// here changes; '' for none.
+	// Of a hook: the first command that runs it, the first that does nothing else, and one of the owner's that does so
+	// beside other work, which nothing here changes; '' for none.
 	virtual std::string hookCommand(const leanInstallation&) const { return ""; }
+	virtual std::string plainCommand(const leanInstallation&) const { return ""; }
 	virtual std::string sharedCommand(const leanInstallation&) const { return ""; }
 };
 

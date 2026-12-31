@@ -14,7 +14,10 @@
 namespace {
 	const std::string URL = "~%[0-9A-Fa-f]{2}~";
 	const std::string ENTITY = "~&(?:#\\d|#[xX][0-9a-fA-F]|[A-Za-z][A-Za-z0-9]*;)~";
-	const std::string DATA_URI = "~^data:([^,\\s]*),(.*)$~si";
+	// Blanks may stand before a parameter, as in a Content-Type, and nowhere else, so that a sentence is no URI.
+	const std::string DATA_URI = "~^data:((?:[^,;\\s]++|;(?:[ \\t]++(?=base64,|[^,;=\\s]++=))?+)*+),(.*)$~si";
+	const std::string IN_BASE64 = "~;[ \\t]*base64$~i";
+	const std::string WHOLE_URL = "~^\\s*+[a-z][a-z0-9+.-]*+://\\S*+\\s*+$~i";
 	constexpr const char* BASE64_MARK = ";base64";
 
 	struct signature {
@@ -42,11 +45,21 @@ namespace {
 		return urlText::decoded(text::replace("+", "%2B", text));
 	}
 
+	// In a whole url a + is a blank only between its ? and its #. A part of one does not tell where it was, so there it
+	// always is.
+	std::string urlDecoded(const std::string& text) {
+		if(!regex::matches(WHOLE_URL, text)) return urlText::decoded(text);
+		const std::size_t fragment = std::min(text.find('#'), text.size());
+		const std::size_t query = std::min(text.find('?'), fragment);
+		return percentDecoded(text.substr(0, query)) + urlText::decoded(text.substr(query, fragment - query))
+			+ percentDecoded(text.substr(fragment));
+	}
+
 	std::optional<std::string> dataBytes(const std::string& text) {
 		const std::optional<regex::match> uri = regex::first(DATA_URI, text);
 		if(!uri) return std::nullopt;
 		const std::string content = percentDecoded((*uri)[2]);
-		if(text::endsWith(text::lower((*uri)[1]), BASE64_MARK)) return base64::decoded(content);
+		if(regex::matches(IN_BASE64, (*uri)[1])) return base64::decoded(content);
 		return content;
 	}
 
@@ -136,8 +149,7 @@ namespace {
 
 textCodecs codecsOf::web() {
 	return {
-		{"url", [](const std::string& text) { return regex::matches(URL, text); }, urlText::decoded, urlText::encoded,
-			true},
+		{"url", [](const std::string& text) { return regex::matches(URL, text); }, urlDecoded, urlText::encoded, true},
 		{"form", isForm, formFields, formOf},
 		{"html", [](const std::string& text) { return regex::matches(ENTITY, text) && htmlText::decoded(text) != text; },
 			htmlText::decoded, escapedHtml, true},

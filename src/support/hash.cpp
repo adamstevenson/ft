@@ -2,15 +2,23 @@
 
 #include "byteStream.h"
 #include "fail.h"
+#include "process.h"
 
+#include <mutex>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+
+namespace {
+	// While OpenSSL looks up a method or draws random bytes, which it does under locks that all threads share.
+	using librariesHeld = std::lock_guard<std::recursive_mutex>;
+}
 
 void hash::digest::release::operator()(evp_md_ctx_st* used) const {
 	EVP_MD_CTX_free(used);
 }
 
 hash::digest::digest(const std::string& algorithm) : context(EVP_MD_CTX_new()) {
+	const librariesHeld held(process::sharedState());
 	const EVP_MD* method = EVP_get_digestbyname(algorithm.c_str());
 	if(method == nullptr) fail("no checksum named " + algorithm);
 	if(EVP_DigestInit_ex(context.get(), method, nullptr) != 1) {
@@ -50,6 +58,7 @@ std::optional<std::string> hash::ofFile(const std::string& path, const std::stri
 
 std::string hash::randomHex(std::size_t bytes) {
 	std::string random(bytes, '\0');
+	const librariesHeld held(process::sharedState());
 	if(RAND_bytes(reinterpret_cast<unsigned char*>(random.data()), static_cast<int>(bytes)) != 1) {
 		fail("no random bytes to be had");
 	}

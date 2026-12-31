@@ -21,6 +21,7 @@ namespace {
 	// Units in a how-long-ago: enough to place a time at a glance.
 	constexpr std::size_t BRIEF_UNITS = 2;
 	const std::string ISO_TIME = "x-m-d\\TH:i:sP";
+	constexpr long long SECOND_MICROSECONDS = 1000000;
 
 	// The label each zone is shown under, by its name.
 	using zoneLabels = orderedMap<std::string, std::string>;
@@ -55,8 +56,25 @@ namespace {
 		return labels;
 	}
 
-	// 1d 3h 30m 15s: at most so many units, counted from the largest one present, zero units left out.
-	std::string spanWords(long long seconds, std::size_t mostUnits) {
+	// The zones asked for by their own names, once each, without those that are UTC.
+	Strings zonesBesideUtc(const Strings& asked) {
+		Strings zones;
+		for(const std::string& name : asked) {
+			const std::string zone = zoneLookup::named(name);
+			if(!zoneLookup::isUtc(zone) && !text::isOneOf(zone, zones)) zones.push_back(zone);
+		}
+		return zones;
+	}
+
+	// ".8" for 800000 microseconds, '' for none.
+	std::string fractionText(long long microseconds) {
+		if(microseconds == 0) return "";
+		return text::trimRight(text::format(".%06lld", microseconds), "0");
+	}
+
+	// 1d 3h 30m 15s: at most so many units, counted from the largest one present, zero units left out. A fraction, as
+	// fractionText() gives it, is for a span shown in all its units.
+	std::string spanWords(long long seconds, std::size_t mostUnits, const std::string& fraction = "") {
 		Strings parts;
 		std::size_t unitsLeft = mostUnits;
 		for(const spanUnit& unit : SPAN_UNITS) {
@@ -65,9 +83,11 @@ namespace {
 			if(unitsLeft == mostUnits && amount == 0) continue;
 			if(unitsLeft == 0) break;
 			unitsLeft--;
-			if(amount > 0) parts.push_back(std::to_string(amount) + unit.suffix);
+			std::string figures = std::to_string(amount);
+			if(unit.seconds == 1) figures += fraction;
+			if(figures != "0") parts.push_back(figures + unit.suffix);
 		}
-		if(parts.empty()) return "0s";
+		if(parts.empty()) return "0" + fraction + "s";
 		return text::join(" ", parts);
 	}
 
@@ -89,13 +109,13 @@ namespace {
 	}
 
 	// 2026-12-08 10:42:05 EST (UTC-5) Tuesday. A zone with no abbreviation of its own prints its offset as one
-	// (+04), which the (UTC+4) already says, so it is left out.
-	std::string clockReading(long long time, const std::string& zone) {
+	// (+04), which the (UTC+4) already says, so it is left out. A fraction follows the seconds.
+	std::string clockReading(long long time, const std::string& zone, const std::string& fraction = "") {
 		const wallClock::moment moment = wallClock::at(time, zone);
 		std::string abbreviation = moment.abbreviation + " ";
 		if(abbreviation[0] == '+' || abbreviation[0] == '-') abbreviation = "";
-		return wallClock::format("Y-m-d H:i:s ", time, zone) + abbreviation + "(" + offsetName(moment.offset) + ") "
-			+ wallClock::format("l", time, zone);
+		return wallClock::format("Y-m-d H:i:s", time, zone) + fraction + " " + abbreviation + "("
+			+ offsetName(moment.offset) + ") " + wallClock::format("l", time, zone);
 	}
 
 	// The days from 1970 to the date a zone has then.
@@ -156,17 +176,52 @@ namespace {
 			" ('2026-03-08 04:17:00 America/New_York')";
 	}
 
-	// The two times and the span between them; a pipe step reads the span's seconds.
-	void printSpan(const timeReading::reading& from, const timeReading::reading& to, const std::string& zoneWords) {
-		const long long seconds = to.epoch - from.epoch;
+	bool isEarlier(const timeReading::reading& one, const timeReading::reading& other) {
+		if(one.epoch != other.epoch) return one.epoch < other.epoch;
+		return one.microseconds < other.microseconds;
+	}
+
+	// The two times, in UTC and in each of the zones, and the span between them; a pipe step reads the span's seconds.
+	void printSpan(const timeReading::reading& from, const timeReading::reading& to, const Strings& zones,
+			const std::string& zoneWords) {
+		const timeReading::reading* first = &from;
+		const timeReading::reading* last = &to;
 		std::string direction = "after";
-		if(seconds < 0) direction = "before";
-		ftReport::verdict("to is " + spanWords(std::llabs(seconds), std::size(SPAN_UNITS)) + " " + direction + " at ("
-			+ std::to_string(seconds) + " seconds)" + zoneWords);
+		std::string sign;
+		if(isEarlier(to, from)) {
+			std::swap(first, last);
+			direction = "before";
+			sign = "-";
+		}
+		long long seconds = last->epoch - first->epoch;
+		long long microseconds = last->microseconds - first->microseconds;
+		if(microseconds < 0) {
+			seconds--;
+			microseconds += SECOND_MICROSECONDS;
+		}
+		const std::string fraction = fractionText(microseconds);
+		const std::string signedSeconds = sign + std::to_string(seconds) + fraction;
+		ftReport::verdict("to is " + spanWords(seconds, std::size(SPAN_UNITS), fraction) + " " + direction + " at ("
+			+ signedSeconds + " seconds)" + zoneWords);
 		printReadingNotes(from);
 		printReadingNotes(to);
-		ftReport::label("at  " + clockReading(from.epoch, "UTC") + "\nto  " + clockReading(to.epoch, "UTC") + "\n");
-		ftReport::row("", std::to_string(seconds) + "\n");
+		// Two ends of one fraction are whole seconds apart, which their clocks show without it.
+		std::string fromFraction;
+		std::string toFraction;
+		if(!fraction.empty()) {
+			fromFraction = fractionText(from.microseconds);
+			toFraction = fractionText(to.microseconds);
+		}
+		ftReport::label("at  " + clockReading(from.epoch, "UTC", fromFraction) + "\nto  "
+			+ clockReading(to.epoch, "UTC", toFraction) + "\n");
+		std::size_t width = 0;
+		for(const std::string& zone : zones) width = std::max(width, zone.size());
+		for(const std::string& zone : zones) {
+			const std::string label = text::padRight(zone, width) + "  ";
+			ftReport::label("at  " + label + clockReading(from.epoch, zone, fromFraction) + "\nto  " + label
+				+ clockReading(to.epoch, zone, toFraction) + "\n");
+		}
+		ftReport::row("", signedSeconds + "\n");
 	}
 
 	// The zone a to names when it is one and no time, none for anything else: to="America/Chicago" asks for at there,
@@ -199,7 +254,8 @@ std::string timeCommand::helpText() const {
 		"Prints now, or --at, in UTC, the machine's zone and each zone named (by default FT_ZONE,\n"
 		"else \"zone\" in the settings file), with the epoch seconds, ISO 8601 and the weekday, how long ago\n"
 		"it is, and whether the zones are on different dates. With --to, prints the span from\n"
-		"--at (default now) to it; a --to that is a zone asks for --at in that zone.\n\n"
+		"--at (default now) to it, with both ends in UTC and each zone named; a --to that is a zone asks\n"
+		"for --at in that zone.\n\n"
 		+ argParser::optionsHelp(spec());
 }
 
@@ -231,14 +287,14 @@ int timeCommand::run(const Strings& arguments) {
 	const auto [flags, zones] = argParser::parseSpec(spec(), arguments);
 	const std::string assumedZone = zoneLookup::named(flags.text("--in-zone", "UTC"));
 	const long long now = wallClock::now();
-	timeReading::reading at = {now, {}, ""};
+	timeReading::reading at = {now, 0, {}, ""};
 	if(flags.has("--at")) at = timeReading::of(flags.text("--at"), assumedZone, now);
 	const zoneLabels toZone = zoneIn(flags.text("--to"));
 	if(toZone.empty() && flags.has("--to")) {
 		const timeReading::reading to = timeReading::of(flags.text("--to"), assumedZone, now);
 		std::string zoneWords;
 		if(!flags.has("--in-zone")) zoneWords = assumedZoneWords(at, to, zones);
-		printSpan(at, to, zoneWords);
+		printSpan(at, to, zonesBesideUtc(zones), zoneWords);
 		return FT_OK;
 	}
 	printMoment(at, shownZones(toZone, zones), now);

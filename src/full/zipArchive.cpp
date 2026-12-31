@@ -158,7 +158,8 @@ namespace {
 			if(type == kind::link) readTarget(index, entry);
 			entry.packed = static_cast<long long>(status.comp_size);
 			entry.method = methodName(status.comp_method);
-			if(status.encryption_method != ZIP_EM_NONE) entry.method += ", encrypted";
+			entry.isEncrypted = status.encryption_method != ZIP_EM_NONE;
+			if(entry.isEncrypted) entry.method += ", encrypted";
 			return entry;
 		}
 	};

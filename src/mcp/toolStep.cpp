@@ -62,13 +62,17 @@ const mcpTool& toolStep::toolOf(const Json& step) const {
 
 // A call that fails never reached its tool, or its tool refused it: a failure like any other, so one bad
 // item does not end ft_each's other items. When a parameter may be the cause, the tool's parameters follow on a line
-// of their own, which ft_each's row would clip.
+// of their own, which ft_each's row would clip. A filter is looked at again here, as an item may have been put into it.
 ftResult toolStep::outcome(const Json& step, const std::string& base) const {
 	const mcpTool& tool = toolOf(step);
 	const toolParameters::reading call = callIn(base, step, tool);
+	const bool isFiltered = outputFilter::isGiven(step, tool);
+	std::string filterProblem;
+	if(isFiltered) filterProblem = outputFilter::refusal(filterOf(step));
 	ftResult result;
 	const std::optional<ftError> failure = failureOf([&]() {
 		if(!call.problem.empty()) fail(call.problem);
+		if(!filterProblem.empty()) fail(filterProblem);
 		if(tool.outcome) {
 			result = tool.outcome(call.arguments);
 		} else {
@@ -80,11 +84,10 @@ ftResult toolStep::outcome(const Json& step, const std::string& base) const {
 		result = ftResult();
 		result.exit = FT_ERROR;
 		result.body = parameters.withoutUsage(failure->message);
-		result.data = result.body;
 		const std::string help = parameters.failureHelp(failure->message, call.unknown);
 		if(!help.empty()) result.body += "\n" + help;
 	}
-	if(!outputFilter::isGiven(step, tool)) return result;
+	if(!isFiltered || !filterProblem.empty()) return result;
 	return outputFilter::appliedToResult(result, filterOf(step).text(), givenValue::base(call.arguments));
 }
 
@@ -163,9 +166,16 @@ std::string toolStep::oneLine(const std::string& tool, const ftResult& result) {
 }
 
 std::string toolStep::excerpt(const std::string& given, std::size_t limit) {
+	return excerpt(given, limit, given);
+}
+
+std::string toolStep::excerpt(const std::string& given, std::size_t limit, const std::string& whole) {
 	Strings lines = textLines::of(given);
-	if(lines.size() <= limit) return text::join("\n", lines);
-	const long long more = static_cast<long long>(lines.size() - limit);
-	lines.resize(limit);
-	return text::join("\n", lines) + "\n… " + quantity::of(more, "more line", "more lines");
+	if(lines.size() > limit) lines.resize(limit);
+	const std::string shown = text::join("\n", lines);
+	const long long moreLines = static_cast<long long>(textLines::of(whole).size()) - static_cast<long long>(lines.size());
+	if(moreLines > 0) return shown + "\n… " + quantity::of(moreLines, "more line", "more lines");
+	if(given.size() >= whole.size()) return shown;
+	const long long moreBytes = static_cast<long long>(whole.size() - given.size());
+	return shown + "\n… " + quantity::of(moreBytes, "more byte", "more bytes");
 }

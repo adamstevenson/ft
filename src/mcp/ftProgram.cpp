@@ -1,7 +1,9 @@
 #include "ftProgram.h"
 
 #include "callCancel.h"
+#include "exitStatus.h"
 #include "fail.h"
+#include "files.h"
 #include "ftApp.h"
 #include "ftReport.h"
 #include "ftSchema.h"
@@ -10,6 +12,17 @@
 namespace {
 	std::string otherProgram() {
 		return process::environmentValue("FTMCP_FT_BINARY");
+	}
+
+	// What an ft that was killed printed may be cut anywhere, so none of it is taken for an answer.
+	void refuseKilled(const process::result& ran) {
+		if(ran.signal == 0) return;
+		// One that was stopped with the call did not fail by itself.
+		callCancel::stopIfAsked();
+		std::string message = "ft was " + exitStatus::killedBy(ran.signal) + ", before it had answered in full";
+		const std::string errors = text::trim(ran.errors);
+		if(!errors.empty()) message += "\n" + errors;
+		fail(message);
 	}
 }
 
@@ -25,7 +38,7 @@ process::result ftProgram::run(const Strings& arguments, const std::string& inpu
 		command.insert(command.begin(), other);
 		result = process::run({.command = command, .input = input});
 	}
-	if(!result.started) fail("cannot start ft");
+	if(!result.started) fail("cannot start ft: " + files::lastProblem());
 	return result;
 }
 
@@ -35,6 +48,7 @@ ftProgram::answer ftProgram::recorded(Strings arguments, const std::string& inpu
 	if(isOtherProgram) flag = "--records";
 	arguments.insert(arguments.begin(), flag);
 	const process::result ran = run(arguments, input);
+	refuseKilled(ran);
 	Json record;
 	if(isOtherProgram) {
 		record = Json::parse(ran.output).value;
